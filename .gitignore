@@ -21,6 +21,10 @@ android-app/app/.cxx/
 *.keystore
 *.jks
 *.p12
+*.pfx
+*.pem
+*.b64
+keystore.properties
 
 # OS / editor clutter
 .DS_Store

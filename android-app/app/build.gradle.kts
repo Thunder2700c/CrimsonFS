@@ -9,12 +9,16 @@ android {
     compileSdk = 36
     ndkVersion = "28.0.13004108"
 
+    val propVersionCode = (project.findProperty("versionCode") as String?)?.toIntOrNull()
+    val propVersionName = (project.findProperty("versionName") as String?)?.takeIf { it.isNotBlank() }
+
     defaultConfig {
+        // Frozen permanently so every future APK installs as an in-place Update.
         applicationId = "dev.crimsonfs"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = propVersionCode ?: 1
+        versionName = propVersionName ?: "0.1.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -23,6 +27,39 @@ android {
         externalNativeBuild {
             cmake {
                 arguments += listOf("-DANDROID_STL=c++_shared")
+            }
+        }
+    }
+
+    val ksPath = System.getenv("KEYSTORE_FILE")?.takeIf { it.isNotBlank() }
+    if (ksPath != null) {
+        val ksPass = System.getenv("KEYSTORE_PASSWORD")
+        val kAlias = System.getenv("KEY_ALIAS")
+        val kPass = System.getenv("KEY_PASSWORD")
+        val missing = buildList {
+            if (ksPass.isNullOrBlank()) add("KEYSTORE_PASSWORD")
+            if (kAlias.isNullOrBlank()) add("KEY_ALIAS")
+            if (kPass.isNullOrBlank()) add("KEY_PASSWORD")
+        }
+        if (missing.isNotEmpty()) {
+            throw GradleException("KEYSTORE_FILE is set but missing required env vars: ${missing.joinToString(", ")}")
+        }
+        val ksFile = file(ksPath)
+        if (!ksFile.isFile) {
+            throw GradleException("KEYSTORE_FILE does not exist: ${ksFile.absolutePath}")
+        }
+        val detectedType = System.getenv("KEYSTORE_TYPE")?.takeIf { it.isNotBlank() } ?: when {
+            ksPath.endsWith(".p12", ignoreCase = true) || ksPath.endsWith(".pfx", ignoreCase = true) -> "PKCS12"
+            ksPath.endsWith(".jks", ignoreCase = true) -> "JKS"
+            else -> "PKCS12"
+        }
+        signingConfigs {
+            create("release") {
+                storeFile = ksFile
+                storeType = detectedType
+                storePassword = ksPass
+                keyAlias = kAlias
+                keyPassword = kPass
             }
         }
     }
@@ -36,22 +73,12 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
             )
-            // Signed with CI release keystore when secrets exist; otherwise debug keystore
-            // so the R8-optimized non-debuggable APK stays directly installable for testing.
-            val ksPath = System.getenv("CRIMSONFS_KEYSTORE")
-            signingConfig = if (!ksPath.isNullOrBlank()) {
-                signingConfigs.create("release") {
-                    storeFile = file(ksPath)
-                    storePassword = System.getenv("CRIMSONFS_KEYSTORE_PASSWORD")
-                    keyAlias = System.getenv("CRIMSONFS_KEY_ALIAS")
-                    keyPassword = System.getenv("CRIMSONFS_KEY_PASSWORD")
-                }
-            } else {
-                signingConfigs.getByName("debug")
-            }
+            // Never silently fall back to an ephemeral debug keystore.
+            signingConfig = if (ksPath != null) signingConfigs.getByName("release") else null
         }
         debug {
-            applicationIdSuffix = ".debug"
+            // Keep applicationId identical to release (no .debug suffix).
+            isDebuggable = true
         }
     }
 

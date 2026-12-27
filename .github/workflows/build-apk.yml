@@ -15,6 +15,8 @@ env:
   LIBARCHIVE_VERSION: "3.8.5"
   ZSTD_VERSION: "1.5.7"
   LZ4_VERSION: "1.10.0"
+  BASE_VERSION: "0.1.0"
+  VERSION_CODE_OFFSET: "100"
 
 jobs:
   blood-core-check:
@@ -147,28 +149,85 @@ jobs:
           fi
           echo "FOSS dependency audit passed."
 
-      - name: Run JVM unit tests & build R8-minified release APK
-        working-directory: android-app
+      - name: Validate signing secrets & decode permanent PKCS12 keystore
         env:
-          CRIMSONFS_KEYSTORE: ${{ secrets.CRIMSONFS_KEYSTORE_PATH }}
-          CRIMSONFS_KEYSTORE_PASSWORD: ${{ secrets.CRIMSONFS_KEYSTORE_PASSWORD }}
-          CRIMSONFS_KEY_ALIAS: ${{ secrets.CRIMSONFS_KEY_ALIAS }}
-          CRIMSONFS_KEY_PASSWORD: ${{ secrets.CRIMSONFS_KEY_PASSWORD }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          ./gradlew :app:testDebugUnitTest --no-daemon
-          ./gradlew assembleRelease --no-daemon
+          MISSING=()
+          [ -z "${ANDROID_KEYSTORE_BASE64:-}" ] && MISSING+=("ANDROID_KEYSTORE_BASE64")
+          [ -z "${ANDROID_KEYSTORE_PASSWORD:-}" ] && MISSING+=("ANDROID_KEYSTORE_PASSWORD")
+          [ -z "${ANDROID_KEY_ALIAS:-}" ] && MISSING+=("ANDROID_KEY_ALIAS")
+          [ -z "${ANDROID_KEY_PASSWORD:-}" ] && MISSING+=("ANDROID_KEY_PASSWORD")
+          if [ "${#MISSING[@]}" -gt 0 ]; then
+            echo "ERROR: Missing required GitHub Actions signing secret(s): ${MISSING[*]}" >&2
+            echo "Refusing to fall back to an ephemeral debug keystore." >&2
+            exit 1
+          fi
+          KS_OUT="$RUNNER_TEMP/crimsonfs-release.p12"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$KS_OUT"
+          chmod 600 "$KS_OUT"
+          if [ ! -s "$KS_OUT" ]; then
+            echo "ERROR: Decoded keystore file is empty." >&2
+            exit 1
+          fi
+          echo "Decoded permanent PKCS12 keystore to runner temp."
 
-      - name: Verify 16 KiB ELF LOAD alignment on EVERY shipped .so (release APK)
+      - name: Run JVM unit tests & build signed R8-minified release APK
+        working-directory: android-app
+        env:
+          KEYSTORE_FILE: ${{ runner.temp }}/crimsonfs-release.p12
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          KEYSTORE_TYPE: PKCS12
+        run: |
+          set -euo pipefail
+          APP_VERSION_CODE=$(( VERSION_CODE_OFFSET + GITHUB_RUN_NUMBER ))
+          if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            APP_VERSION_NAME="${GITHUB_REF_NAME#v}"
+          else
+            APP_VERSION_NAME="${BASE_VERSION}-build.${GITHUB_RUN_NUMBER}"
+          fi
+          echo "Building dev.crimsonfs versionCode=$APP_VERSION_CODE versionName=$APP_VERSION_NAME"
+          ./gradlew :app:testDebugUnitTest --no-daemon
+          ./gradlew assembleRelease \
+            -PversionCode="$APP_VERSION_CODE" \
+            -PversionName="$APP_VERSION_NAME" \
+            --no-daemon
+
+      - name: Verify signature, upgrade-safety & 16 KiB ELF alignment
         env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_SDK_ROOT }}/ndk/${{ env.NDK_VERSION }}
         run: |
           set -euo pipefail
+          SDK_DIR="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          BUILD_TOOLS=$(ls -d "$SDK_DIR"/build-tools/* | sort -V | tail -n 1)
+          RELEASE_APK=$(ls android-app/app/build/outputs/apk/release/*.apk | head -n 1)
+          echo "Inspecting $RELEASE_APK (build-tools: $BUILD_TOOLS)"
+
+          echo "=== apksigner certificate verification ==="
+          "$BUILD_TOOLS/apksigner" verify --print-certs "$RELEASE_APK"
+
+          echo "=== aapt2 badging verification ==="
+          BADGING=$("$BUILD_TOOLS/aapt2" dump badging "$RELEASE_APK")
+          echo "$BADGING" | grep -E "^package:|application-debuggable"
+          if ! echo "$BADGING" | grep -q "name='dev.crimsonfs'"; then
+            echo "ERROR: applicationId is not frozen at dev.crimsonfs!" >&2
+            exit 1
+          fi
+          if echo "$BADGING" | grep -q "application-debuggable"; then
+            echo "ERROR: Release APK must not be debuggable!" >&2
+            exit 1
+          fi
+
+          echo "=== 16 KiB ELF LOAD alignment check ==="
           READELF="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
           UNZIP_DIR="$RUNNER_TEMP/apk_libs"
           mkdir -p "$UNZIP_DIR"
-          RELEASE_APK=$(ls android-app/app/build/outputs/apk/release/*.apk | head -n 1)
-          echo "Inspecting $RELEASE_APK"
           unzip -o "$RELEASE_APK" "lib/arm64-v8a/*.so" -d "$UNZIP_DIR"
           python3 - "$READELF" "$UNZIP_DIR/lib/arm64-v8a" <<'PY'
           import pathlib, re, subprocess, sys
@@ -198,10 +257,13 @@ jobs:
           path: |
             android-app/app/build/outputs/apk/release/*.apk
 
-      - name: Attach APKs to GitHub Release on v* tags
+      - name: Attach APK to GitHub Release on v* tags
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            android-app/app/build/outputs/apk/debug/*.apk
             android-app/app/build/outputs/apk/release/*.apk
+
+      - name: Clean up decoded signing keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/crimsonfs-release.p12"
