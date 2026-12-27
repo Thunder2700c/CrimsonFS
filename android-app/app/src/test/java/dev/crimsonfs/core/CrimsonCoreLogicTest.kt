@@ -105,4 +105,47 @@ class CrimsonCoreLogicTest {
         val mp3Header = byteArrayOf(0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00)
         assertFalse(FileOps.isLikelyTextBytes(mp3Header))
     }
+
+    @Test
+    fun `parentDirOf steps up cleanly and stops at internal root`() {
+        val root = "/storage/emulated/0"
+        assertEquals("/storage/emulated/0/Download", FileOps.parentDirOf("/storage/emulated/0/Download/Mods", root))
+        assertEquals("/storage/emulated/0", FileOps.parentDirOf("/storage/emulated/0/Download", root))
+        assertNull(FileOps.parentDirOf("/storage/emulated/0", root))
+        assertNull(FileOps.parentDirOf("/storage/emulated/0/", root))
+    }
+
+    @Test
+    fun `buildArchiveFolderView and parentArchivePrefix handle nested folders`() {
+        val entries = listOf(
+            ArchiveEntry("manifest.json", 512L, isDir = false, isSymlink = false),
+            ArchiveEntry("textures/", 0L, isDir = true, isSymlink = false),
+            ArchiveEntry("textures/blocks/stone.png", 1024L, isDir = false, isSymlink = false),
+            ArchiveEntry("textures/blocks/dirt.png", 2048L, isDir = false, isSymlink = false),
+            ArchiveEntry("textures/items/sword.png", 256L, isDir = false, isSymlink = false),
+        )
+        val rootRows = FileOps.buildArchiveFolderView(entries, "")
+        assertEquals(2, rootRows.size)
+        assertTrue(rootRows[0].isDir)
+        assertEquals("textures", rootRows[0].name)
+        assertEquals("textures/", rootRows[0].fullPath)
+        assertEquals(3, rootRows[0].childCount)
+        assertEquals(3328L, rootRows[0].sizeBytes)
+        assertEquals("manifest.json", rootRows[1].name)
+
+        val texRows = FileOps.buildArchiveFolderView(entries, "textures/")
+        assertEquals(listOf("blocks", "items"), texRows.map { it.name })
+        assertEquals(2, texRows[0].childCount)
+        assertEquals(3072L, texRows[0].sizeBytes)
+
+        assertEquals("textures/", FileOps.parentArchivePrefix("textures/blocks/"))
+        assertEquals("", FileOps.parentArchivePrefix("textures/"))
+        assertEquals("", FileOps.parentArchivePrefix(""))
+    }
+
+    @Test
+    fun `formatBytes formats terabytes accurately`() {
+        assertEquals("2.00 TB", FileOps.formatBytes(2L * 1_099_511_627_776L))
+        assertEquals("5.0 GB", FileOps.formatBytes(5L * 1_073_741_824L))
+    }
 }

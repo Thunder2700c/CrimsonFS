@@ -1,8 +1,11 @@
 package dev.crimsonfs.ui.screens
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -11,12 +14,18 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.outlined.Description
+import androidx.compose.material.icons.outlined.Folder
+import androidx.compose.material.icons.outlined.VerifiedUser
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -32,12 +41,15 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.crimsonfs.core.ArchiveBrowserRow
 import dev.crimsonfs.core.ArchiveEntry
 import dev.crimsonfs.core.ArchiveSummary
 import dev.crimsonfs.core.ConflictPolicy
@@ -49,118 +61,241 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 
+/**
+ * ZArchiver-style nested archive browser: shows one folder level at a time inside `.zip`,
+ * `.tar*`, `.7z`, `.iso`, and `.mc*`, with hardware/gesture Back stepping up folder-by-folder
+ * and a one-tap CRC/safety integrity Test button powered by Blood `crimson-core`.
+ */
 @Composable
 fun ArchiveScreen(
     archivePath: String,
     onBack: () -> Unit,
-    onStartExtract: () -> Unit,
+    onStartTransfer: () -> Unit,
     onMessage: (String) -> Unit,
 ) {
     val palette = LocalCrimsonPalette.current
     val context = LocalContext.current
     val name = remember(archivePath) { File(archivePath).name }
 
-    var summary by remember { mutableStateOf<ArchiveSummary?>(null) }
-    var entries by remember { mutableStateOf<List<ArchiveEntry>>(emptyList()) }
+    var summary by remember(archivePath) { mutableStateOf<ArchiveSummary?>(null) }
+    var allEntries by remember(archivePath) { mutableStateOf<List<ArchiveEntry>>(emptyList()) }
+    var currentPrefix by remember(archivePath) { mutableStateOf("") }
+    var visibleRows by remember(archivePath) { mutableStateOf<List<ArchiveBrowserRow>>(emptyList()) }
+    var loading by remember(archivePath) { mutableStateOf(true) }
+
+    // Hardware / gesture Back steps up inside the archive before closing ArchiveScreen.
+    BackHandler {
+        if (currentPrefix.isNotEmpty()) {
+            currentPrefix = FileOps.parentArchivePrefix(currentPrefix)
+        } else {
+            onBack()
+        }
+    }
 
     LaunchedEffect(archivePath) {
-        withContext(Dispatchers.IO) {
-            summary = CrimsonNative.inspectArchive(archivePath)
-            entries = CrimsonNative.listEntries(archivePath)
+        loading = true
+        val (sum, list) = withContext(Dispatchers.IO) {
+            CrimsonNative.inspectArchive(archivePath) to CrimsonNative.listEntries(archivePath)
         }
+        summary = sum
+        allEntries = list
+        loading = false
+    }
+
+    LaunchedEffect(allEntries, currentPrefix) {
+        visibleRows = withContext(Dispatchers.Default) {
+            FileOps.buildArchiveFolderView(allEntries, currentPrefix)
+        }
+    }
+
+    val crumbs = remember(currentPrefix, name) {
+        val list = mutableListOf(name to "")
+        var acc = ""
+        for (seg in currentPrefix.trim('/').split('/').filter { it.isNotEmpty() }) {
+            acc = "$acc$seg/"
+            list += seg to acc
+        }
+        list
     }
 
     Column(modifier = Modifier.fillMaxSize().background(palette.bg)) {
         Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 10.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            IconButton(onClick = onBack) {
+            IconButton(onClick = {
+                if (currentPrefix.isNotEmpty()) currentPrefix = FileOps.parentArchivePrefix(currentPrefix)
+                else onBack()
+            }) {
                 Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "Back", tint = palette.text)
             }
-            Text(name, color = palette.text, fontWeight = FontWeight.Bold, fontSize = 17.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(name, color = palette.text, fontWeight = FontWeight.Bold, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                val meta = summary?.let { "${it.entryCount} items · ${FileOps.formatBytes(it.totalUncompressedBytes)} extracted" }
+                    ?: if (loading) "Scanning archive…" else "Archive ready"
+                Text(meta, color = palette.muted, fontSize = 11.5.sp, fontFamily = FontFamily.Monospace)
+            }
+            IconButton(onClick = {
+                TransferManager.startTestArchive(context, archivePath)
+                onStartTransfer()
+            }) {
+                Icon(Icons.Outlined.VerifiedUser, contentDescription = "Test archive", tint = palette.accent)
+            }
         }
 
+        // Archive path breadcrumbs
+        LazyRow(
+            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 2.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            itemsIndexed(crumbs) { idx, (label, prefix) ->
+                val isLast = idx == crumbs.lastIndex
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (idx > 0) {
+                        Text("›", color = palette.muted, fontSize = 12.sp)
+                        Spacer(Modifier.width(4.dp))
+                    }
+                    Text(
+                        label,
+                        color = if (isLast) palette.text else palette.muted,
+                        fontWeight = if (isLast) FontWeight.SemiBold else FontWeight.Normal,
+                        fontSize = 12.sp,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(if (isLast) palette.surface else Color.Transparent)
+                            .clickable { currentPrefix = prefix }
+                            .padding(horizontal = 7.dp, vertical = 4.dp),
+                    )
+                }
+            }
+        }
+
+        Spacer(Modifier.height(6.dp))
+
+        // Action strip
         Surface(
             color = palette.surface,
-            shape = RoundedCornerShape(14.dp),
+            shape = RoundedCornerShape(12.dp),
             border = BorderStroke(1.dp, palette.border),
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp),
         ) {
-            Column(modifier = Modifier.padding(14.dp)) {
-                val info = summary?.let { "${it.entryCount} items · ${FileOps.formatBytes(it.totalUncompressedBytes)} extracted" } ?: "Inspecting archive…"
-                Text(info, color = palette.text, fontWeight = FontWeight.SemiBold, fontSize = 13.5.sp)
+            Column(modifier = Modifier.padding(10.dp)) {
                 if (summary?.hasEntryOver4GiB == true) {
-                    Spacer(Modifier.height(4.dp))
-                    Text("Contains a file over 4 GB (requires exFAT / internal storage).", color = palette.warning, fontSize = 12.sp)
+                    Text("Contains a file > 4 GB (requires internal storage or exFAT).", color = palette.warning, fontSize = 11.5.sp)
+                    Spacer(Modifier.height(6.dp))
                 }
-                Spacer(Modifier.height(12.dp))
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(
                         onClick = {
                             val dest = File(archivePath).parent ?: return@Button
                             TransferManager.startExtract(context, archivePath, dest, ConflictPolicy.OVERWRITE)
-                            onStartExtract()
+                            onStartTransfer()
                         },
                         colors = ButtonDefaults.buttonColors(containerColor = palette.accent, contentColor = palette.onAccent),
-                        shape = RoundedCornerShape(10.dp),
+                        shape = RoundedCornerShape(9.dp),
                         modifier = Modifier.weight(1f),
                     ) {
-                        Text("Extract here")
+                        Text("Extract here", fontSize = 13.sp, maxLines = 1)
                     }
                     OutlinedButton(
                         onClick = {
                             val dest = File(archivePath).parent + "/" + FileOps.splitStemAndExt(File(archivePath).name).stem
                             TransferManager.startExtract(context, archivePath, dest, ConflictPolicy.RENAME)
-                            onStartExtract()
+                            onStartTransfer()
                         },
-                        shape = RoundedCornerShape(10.dp),
+                        shape = RoundedCornerShape(9.dp),
                         modifier = Modifier.weight(1f),
                     ) {
-                        Text("Extract to folder", color = palette.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text("Extract to folder", color = palette.text, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
             }
         }
 
-        Spacer(Modifier.height(12.dp))
-        Text("Contents", color = palette.muted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(horizontal = 18.dp, vertical = 4.dp))
+        Spacer(Modifier.height(8.dp))
 
         LazyColumn(
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp),
             modifier = Modifier.fillMaxSize(),
         ) {
-            items(
-                items = entries,
-                key = { it.path },
-                contentType = { if (it.isDir) 0 else 1 },
-            ) { e ->
-                Surface(
-                    color = palette.surface,
-                    border = BorderStroke(0.5.dp, palette.border),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 11.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+            if (currentPrefix.isNotEmpty()) {
+                item(key = "..") {
+                    Surface(
+                        color = palette.surface,
+                        border = BorderStroke(0.5.dp, palette.border),
+                        modifier = Modifier.fillMaxWidth().clickable {
+                            currentPrefix = FileOps.parentArchivePrefix(currentPrefix)
+                        },
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(e.path, color = palette.text, fontSize = 13.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text(
-                                if (e.isDir) "Folder" else FileOps.formatBytes(e.sizeBytes),
-                                color = palette.muted,
-                                fontSize = 11.5.sp,
-                                fontFamily = FontFamily.Monospace,
-                            )
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Box(
+                                modifier = Modifier.size(34.dp).clip(RoundedCornerShape(8.dp)).background(palette.bg),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(Icons.Outlined.Folder, contentDescription = null, tint = palette.accent, modifier = Modifier.size(18.dp))
+                            }
+                            Spacer(Modifier.width(12.dp))
+                            Text("..", color = palette.text, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                            Spacer(Modifier.width(8.dp))
+                            Text("Parent folder", color = palette.muted, fontSize = 11.5.sp)
                         }
-                        Spacer(Modifier.width(8.dp))
                     }
                 }
             }
-            if (entries.isEmpty() && !CrimsonNative.isLoaded) {
+
+            items(
+                items = visibleRows,
+                key = { it.fullPath },
+                contentType = { if (it.isDir) 0 else 1 },
+            ) { row ->
+                Surface(
+                    color = palette.surface,
+                    border = BorderStroke(0.5.dp, palette.border),
+                    modifier = Modifier.fillMaxWidth().clickable {
+                        if (row.isDir) currentPrefix = row.fullPath
+                        else onMessage("Use Extract here / Extract to folder to unpack ${row.name}")
+                    },
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(
+                            modifier = Modifier.size(34.dp).clip(RoundedCornerShape(8.dp)).background(palette.bg),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = if (row.isDir) Icons.Outlined.Folder else Icons.Outlined.Description,
+                                contentDescription = null,
+                                tint = if (row.isDir) palette.accent else palette.muted,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(row.name, color = palette.text, fontSize = 13.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            val sub = if (row.isDir) {
+                                "${row.childCount} item${if (row.childCount == 1) "" else "s"} · ${FileOps.formatBytes(row.sizeBytes)}"
+                            } else {
+                                FileOps.formatBytes(row.sizeBytes)
+                            }
+                            Text(sub, color = palette.muted, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                        }
+                        if (row.isDir) {
+                            Text("›", color = palette.muted, fontSize = 18.sp, modifier = Modifier.padding(horizontal = 6.dp))
+                        }
+                    }
+                }
+            }
+            if (!loading && visibleRows.isEmpty()) {
                 item {
                     Text(
-                        "Native CrimsonFS engine loads in the arm64-v8a build compiled by GitHub Actions.",
+                        if (!CrimsonNative.isLoaded) "Native CrimsonFS engine unavailable."
+                        else "Folder is empty.",
                         color = palette.muted,
                         fontSize = 12.5.sp,
                         modifier = Modifier.padding(16.dp),

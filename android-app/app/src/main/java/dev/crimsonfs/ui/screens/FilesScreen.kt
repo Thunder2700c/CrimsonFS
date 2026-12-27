@@ -1,5 +1,11 @@
 package dev.crimsonfs.ui.screens
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
@@ -19,12 +25,14 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.Sort
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Android
 import androidx.compose.material.icons.outlined.Archive
@@ -49,9 +57,11 @@ import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.NoteAdd
 import androidx.compose.material.icons.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.Palette
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.SelectAll
 import androidx.compose.material.icons.outlined.Share
+import androidx.compose.material.icons.outlined.VerifiedUser
 import androidx.compose.material.icons.outlined.VideoFile
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
@@ -59,6 +69,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -70,6 +81,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
@@ -81,6 +93,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
@@ -92,7 +106,10 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import dev.crimsonfs.R
+import dev.crimsonfs.core.BrowserPrefs
+import dev.crimsonfs.core.BrowserPrefsStore
 import dev.crimsonfs.core.ClipboardEntry
 import dev.crimsonfs.core.ConflictPolicy
 import dev.crimsonfs.core.DirectoryLoader
@@ -105,7 +122,9 @@ import dev.crimsonfs.core.MinecraftImportResult
 import dev.crimsonfs.core.MinecraftImporter
 import dev.crimsonfs.core.OutputFormat
 import dev.crimsonfs.core.ShareHelper
+import dev.crimsonfs.core.SortMode
 import dev.crimsonfs.core.TransferManager
+import dev.crimsonfs.core.ViewMode
 import dev.crimsonfs.storage.StandardStorageProvider
 import dev.crimsonfs.storage.StorageResult
 import dev.crimsonfs.ui.model.FileUiItem
@@ -131,7 +150,10 @@ private sealed interface FilesDialog {
 fun FilesScreen(
     currentDir: String,
     internalRoot: String,
+    browserPrefs: BrowserPrefs,
+    scrollMemory: MutableMap<String, Pair<Int, Int>>,
     onNavigate: (String) -> Unit,
+    onRequestExit: () -> Unit,
     onOpenDrawer: () -> Unit,
     onOpenArchive: (String) -> Unit,
     onOpenTransfers: () -> Unit,
@@ -148,21 +170,49 @@ fun FilesScreen(
     val conflictPrompt by TransferManager.conflictPrompt.collectAsState()
     val refreshTick by TransferManager.refreshSignal.collectAsState()
 
+    var searchVisible by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
-    var bentoMode by remember { mutableStateOf(false) }
-    var items by remember { mutableStateOf<List<FileUiItem>>(emptyList()) }
-    var filtered by remember { mutableStateOf<List<FileUiItem>>(emptyList()) }
-    var spaceSummary by remember { mutableStateOf<StorageSummaryUi?>(null) }
-    var errorNotice by remember { mutableStateOf<String?>(null) }
+    val searchFocusRequester = remember { FocusRequester() }
+
+    // Seed instantly from cache when returning from a subfolder (zero blank flash).
+    var items by remember(currentDir) {
+        mutableStateOf(DirectoryLoader.peek(currentDir, browserPrefs) ?: emptyList())
+    }
+    var filtered by remember(currentDir) { mutableStateOf(items) }
+    var spaceSummary by remember { mutableStateOf<StorageSummaryUi?>(DirectoryLoader.peekSpace()) }
+    var errorNotice by remember(currentDir) { mutableStateOf<String?>(null) }
     var selectedPaths by remember { mutableStateOf<Set<String>>(emptySet()) }
     var activeSheetItem by remember { mutableStateOf<FileUiItem?>(null) }
     var activeDialog by remember { mutableStateOf<FilesDialog?>(null) }
     var fabExpanded by remember { mutableStateOf(false) }
+    var sortMenuOpen by remember { mutableStateOf(false) }
     var batchMoreOpen by remember { mutableStateOf(false) }
 
-    val isAtRoot by remember(currentDir, internalRoot) {
-        derivedStateOf { FileOps.normalizePosix(currentDir) == FileOps.normalizePosix(internalRoot) }
+    var pendingTransferAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+    val notifLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { _ ->
+        pendingTransferAction?.invoke()
+        pendingTransferAction = null
     }
+    val runWithNotifPermission: (() -> Unit) -> Unit = remember(context, notifLauncher) {
+        { action: () -> Unit ->
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+            ) {
+                pendingTransferAction = action
+                notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            } else {
+                action()
+            }
+            Unit
+        }
+    }
+
+    val parentDir = remember(currentDir, internalRoot) {
+        FileOps.parentDirOf(currentDir, internalRoot)
+    }
+    val isAtRoot by remember(parentDir) { derivedStateOf { parentDir == null } }
     val inSelectionMode by remember { derivedStateOf { selectedPaths.isNotEmpty() } }
     val selectedItems by remember(items) {
         derivedStateOf { items.filter { it.path in selectedPaths } }
@@ -174,17 +224,61 @@ fun FilesScreen(
         FileOps.buildBreadcrumbs(currentDir, internalRoot)
     }
 
+    // ZArchiver-grade Back stack: overlays -> selection -> search -> parent folder -> double-tap exit.
+    BackHandler(enabled = true) {
+        when {
+            fabExpanded -> fabExpanded = false
+            sortMenuOpen -> sortMenuOpen = false
+            batchMoreOpen -> batchMoreOpen = false
+            activeDialog != null -> activeDialog = null
+            activeSheetItem != null -> activeSheetItem = null
+            inSelectionMode -> selectedPaths = emptySet()
+            searchVisible || searchQuery.isNotEmpty() -> {
+                searchVisible = false
+                searchQuery = ""
+            }
+            parentDir != null -> onNavigate(parentDir)
+            else -> onRequestExit()
+        }
+    }
+
+    // Save and restore scroll position per folder and view mode.
+    val scrollKey = if (browserPrefs.viewMode == ViewMode.BENTO) "bento:$currentDir" else "list:$currentDir"
+    val listState = remember(scrollKey) {
+        val saved = scrollMemory[scrollKey]
+        LazyListState(saved?.first ?: 0, saved?.second ?: 0)
+    }
+    DisposableEffect(scrollKey, listState) {
+        onDispose {
+            scrollMemory[scrollKey] = listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset
+        }
+    }
+
     // Clear selection when changing directory.
     LaunchedEffect(currentDir) {
         selectedPaths = emptySet()
     }
 
+    LaunchedEffect(searchVisible) {
+        if (searchVisible) {
+            runCatching { searchFocusRequester.requestFocus() }
+        }
+    }
+
     // Strict off-main-thread directory load, StatFs caching, classification, and formatting.
     LaunchedEffect(currentDir, refreshTick) {
-        val snap = DirectoryLoader.load(storage, currentDir)
+        val snap = DirectoryLoader.load(storage, currentDir, browserPrefs)
         items = snap.items
         spaceSummary = snap.storageSummary
         errorNotice = snap.errorMessage
+    }
+
+    // Instant in-memory re-sort / hidden toggle when BrowserPrefs change.
+    LaunchedEffect(browserPrefs) {
+        val cached = DirectoryLoader.peek(currentDir, browserPrefs)
+        if (cached != null) {
+            items = cached
+        }
     }
 
     // Filter off the UI thread.
@@ -202,6 +296,7 @@ fun FilesScreen(
     val toggleSelect: (String) -> Unit = remember {
         { path: String ->
             selectedPaths = if (path in selectedPaths) selectedPaths - path else selectedPaths + path
+            Unit
         }
     }
 
@@ -240,17 +335,20 @@ fun FilesScreen(
         }
     }
 
-    val toClipboardEntries: (List<FileUiItem>) -> List<ClipboardEntry> = { list ->
-        list.map { ClipboardEntry(it.path, it.name, it.isDirectory, it.sizeBytes) }
+    val toClipboardEntries: (List<FileUiItem>) -> List<ClipboardEntry> = remember {
+        { list: List<FileUiItem> ->
+            list.map { ClipboardEntry(it.path, it.name, it.isDirectory, it.sizeBytes) }
+        }
     }
+
+    val compact = browserPrefs.viewMode == ViewMode.COMPACT
 
     Box(modifier = Modifier.fillMaxSize().background(palette.bg)) {
         Column(modifier = Modifier.fillMaxSize()) {
             if (inSelectionMode) {
-                // Contextual multi-select top bar
                 Surface(color = palette.surface, border = BorderStroke(0.5.dp, palette.border)) {
                     Row(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 8.dp),
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         IconButton(onClick = { selectedPaths = emptySet() }) {
@@ -261,12 +359,12 @@ fun FilesScreen(
                                 "${selectedItems.size} selected",
                                 color = palette.text,
                                 fontWeight = FontWeight.Bold,
-                                fontSize = 15.5.sp,
+                                fontSize = 15.sp,
                             )
                             Text(
                                 FileOps.formatBytes(selectedBytes),
                                 color = palette.muted,
-                                fontSize = 11.5.sp,
+                                fontSize = 11.sp,
                                 fontFamily = FontFamily.Monospace,
                             )
                         }
@@ -277,71 +375,171 @@ fun FilesScreen(
                             val all = filtered.map { it.path }.toSet()
                             selectedPaths = all - selectedPaths
                         }) {
-                            Text("Invert", color = palette.accent, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                            Text("Invert", color = palette.accent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                         }
                         TextButton(onClick = { selectedPaths = emptySet() }) {
-                            Text("None", color = palette.muted, fontSize = 12.5.sp)
+                            Text("None", color = palette.muted, fontSize = 12.sp)
                         }
                     }
                 }
             } else {
-                // Clean header
+                // Compact ZArchiver-grade header
                 Row(
-                    modifier = Modifier.fillMaxWidth().padding(start = 6.dp, end = 10.dp, top = 8.dp),
+                    modifier = Modifier.fillMaxWidth().padding(start = 4.dp, end = 4.dp, top = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    IconButton(onClick = onOpenDrawer) {
+                    IconButton(onClick = onOpenDrawer, modifier = Modifier.size(40.dp)) {
                         Icon(Icons.Outlined.Menu, contentDescription = "Menu", tint = palette.text)
                     }
                     Image(
                         painter = painterResource(R.drawable.ic_splash_logo),
                         contentDescription = "CrimsonFS",
-                        modifier = Modifier.size(32.dp).clip(RoundedCornerShape(8.dp)),
+                        modifier = Modifier.size(28.dp).clip(RoundedCornerShape(7.dp)),
                     )
-                    Spacer(Modifier.width(10.dp))
+                    Spacer(Modifier.width(8.dp))
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("CrimsonFS", color = palette.text, fontWeight = FontWeight.Bold, fontSize = 17.5.sp)
+                        Text(
+                            "CrimsonFS",
+                            color = palette.text,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 16.sp,
+                            maxLines = 1,
+                        )
                         Text(
                             spaceSummary?.headerFreeText ?: "Shared storage",
                             color = palette.muted,
-                            fontSize = 11.5.sp,
+                            fontSize = 10.5.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    IconButton(onClick = onOpenThemes) {
-                        Icon(Icons.Outlined.Palette, contentDescription = "Themes", tint = palette.text)
+                    IconButton(
+                        onClick = {
+                            if (searchVisible) {
+                                searchVisible = false
+                                searchQuery = ""
+                            } else {
+                                searchVisible = true
+                            }
+                        },
+                        modifier = Modifier.size(38.dp),
+                    ) {
+                        Icon(
+                            if (searchVisible) Icons.Outlined.Close else Icons.Outlined.Search,
+                            contentDescription = "Search",
+                            tint = if (searchVisible) palette.accent else palette.text,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                    Box {
+                        IconButton(onClick = { sortMenuOpen = true }, modifier = Modifier.size(38.dp)) {
+                            Icon(
+                                Icons.AutoMirrored.Outlined.Sort,
+                                contentDescription = "Sort and view options",
+                                tint = palette.text,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = sortMenuOpen,
+                            onDismissRequest = { sortMenuOpen = false },
+                        ) {
+                            SortMode.entries.forEach { mode ->
+                                val active = browserPrefs.sortMode == mode
+                                val arrow = if (active) (if (browserPrefs.ascending) " ↑" else " ↓") else ""
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            "${mode.label}$arrow",
+                                            fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
+                                            color = if (active) palette.accent else palette.text,
+                                        )
+                                    },
+                                    onClick = {
+                                        val nextAsc = if (active) !browserPrefs.ascending else true
+                                        sortMenuOpen = false
+                                        scope.launch { BrowserPrefsStore.setSort(context, mode, nextAsc) }
+                                    },
+                                )
+                            }
+                            HorizontalDivider()
+                            DropdownMenuItem(
+                                text = {
+                                    Text(if (browserPrefs.ascending) "Order: Ascending" else "Order: Descending")
+                                },
+                                onClick = {
+                                    sortMenuOpen = false
+                                    scope.launch {
+                                        BrowserPrefsStore.setSort(context, browserPrefs.sortMode, !browserPrefs.ascending)
+                                    }
+                                },
+                            )
+                            DropdownMenuItem(
+                                leadingIcon = {
+                                    Checkbox(
+                                        checked = browserPrefs.showHidden,
+                                        onCheckedChange = null,
+                                    )
+                                },
+                                text = { Text("Show hidden files") },
+                                onClick = {
+                                    sortMenuOpen = false
+                                    scope.launch {
+                                        BrowserPrefsStore.setShowHidden(context, !browserPrefs.showHidden)
+                                    }
+                                },
+                            )
+                        }
+                    }
+                    IconButton(
+                        onClick = {
+                            DirectoryLoader.invalidate(currentDir)
+                            TransferManager.bumpRefresh()
+                        },
+                        modifier = Modifier.size(38.dp),
+                    ) {
+                        Icon(Icons.Outlined.Refresh, contentDescription = "Refresh", tint = palette.text, modifier = Modifier.size(20.dp))
+                    }
+                    IconButton(onClick = onOpenThemes, modifier = Modifier.size(38.dp)) {
+                        Icon(Icons.Outlined.Palette, contentDescription = "Themes", tint = palette.text, modifier = Modifier.size(20.dp))
                     }
                 }
 
-                // Search bar
-                OutlinedTextField(
-                    value = searchQuery,
-                    onValueChange = { searchQuery = it },
-                    placeholder = { Text("Search files and folders", color = palette.muted, fontSize = 14.sp) },
-                    leadingIcon = { Icon(Icons.Outlined.Search, contentDescription = null, tint = palette.muted) },
-                    trailingIcon = {
-                        if (searchQuery.isNotEmpty()) {
-                            IconButton(onClick = { searchQuery = "" }) {
-                                Icon(Icons.Outlined.Close, contentDescription = "Clear search", tint = palette.muted)
+                // Collapsible search bar (hidden by default to maximize visible rows like ZArchiver)
+                if (searchVisible) {
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        placeholder = { Text("Filter current folder", color = palette.muted, fontSize = 13.5.sp) },
+                        leadingIcon = { Icon(Icons.Outlined.Search, contentDescription = null, tint = palette.muted, modifier = Modifier.size(18.dp)) },
+                        trailingIcon = {
+                            if (searchQuery.isNotEmpty()) {
+                                IconButton(onClick = { searchQuery = "" }) {
+                                    Icon(Icons.Outlined.Close, contentDescription = "Clear search", tint = palette.muted, modifier = Modifier.size(18.dp))
+                                }
                             }
-                        }
-                    },
-                    singleLine = true,
-                    shape = RoundedCornerShape(12.dp),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedContainerColor = palette.surface,
-                        unfocusedContainerColor = palette.surface,
-                        focusedBorderColor = palette.accent,
-                        unfocusedBorderColor = palette.border,
-                        focusedTextColor = palette.text,
-                        unfocusedTextColor = palette.text,
-                    ),
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp),
-                )
+                        },
+                        singleLine = true,
+                        shape = RoundedCornerShape(10.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedContainerColor = palette.surface,
+                            unfocusedContainerColor = palette.surface,
+                            focusedBorderColor = palette.accent,
+                            unfocusedBorderColor = palette.border,
+                            focusedTextColor = palette.text,
+                            unfocusedTextColor = palette.text,
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 4.dp)
+                            .focusRequester(searchFocusRequester),
+                    )
+                }
             }
 
             // Clean breadcrumbs (shows `Internal Storage › Download`, never `/storage/emulated/0`)
             LazyRow(
-                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 2.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp),
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -356,63 +554,77 @@ fun FilesScreen(
                             label,
                             color = if (isLast) palette.text else palette.muted,
                             fontWeight = if (isLast) FontWeight.SemiBold else FontWeight.Normal,
-                            fontSize = 12.5.sp,
+                            fontSize = 12.sp,
                             modifier = Modifier
                                 .clip(RoundedCornerShape(6.dp))
                                 .background(if (isLast) palette.surface else Color.Transparent)
                                 .clickable { onNavigate(path) }
-                                .padding(horizontal = 7.dp, vertical = 4.dp),
+                                .padding(horizontal = 6.dp, vertical = 3.dp),
                         )
                     }
                 }
             }
 
-            // Hide usage card inside subfolders so more file rows fit cleanly.
+            // Show storage usage bar only at Internal Storage root so subfolders fit maximum rows.
             val summary = spaceSummary
-            if (isAtRoot && !inSelectionMode && summary != null && summary.totalBytes > 0L) {
-                Spacer(Modifier.height(6.dp))
+            if (isAtRoot && !inSelectionMode && !searchVisible && summary != null && summary.totalBytes > 0L) {
+                Spacer(Modifier.height(4.dp))
                 Surface(
                     color = palette.surface,
-                    shape = RoundedCornerShape(14.dp),
+                    shape = RoundedCornerShape(12.dp),
                     border = BorderStroke(1.dp, palette.border),
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp),
                 ) {
-                    Column(modifier = Modifier.padding(12.dp)) {
+                    Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)) {
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            Text("Internal Storage", color = palette.text, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                            Text(summary.usedText, color = palette.muted, fontSize = 11.5.sp, fontFamily = FontFamily.Monospace)
+                            Text("Internal Storage", color = palette.text, fontWeight = FontWeight.SemiBold, fontSize = 12.5.sp)
+                            Text(summary.usedText, color = palette.muted, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
                         }
-                        Spacer(Modifier.height(7.dp))
+                        Spacer(Modifier.height(5.dp))
                         LinearProgressIndicator(
                             progress = { summary.usedFraction },
                             color = palette.accent,
                             trackColor = palette.surfaceRaised,
-                            modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(99.dp)),
+                            modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(99.dp)),
                         )
                     }
                 }
             }
 
-            // Count + List/Bento toggle
+            // Count + persisted 3-mode density toggle (Compact / List / Bento)
             Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Text("${filtered.size} items", color = palette.muted, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                Text(
+                    "${filtered.size} items · ${browserPrefs.sortMode.label}${if (browserPrefs.ascending) " ↑" else " ↓"}",
+                    color = palette.muted,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
                 Row(
-                    modifier = Modifier.clip(RoundedCornerShape(9.dp)).background(palette.surface).padding(2.dp),
+                    modifier = Modifier.clip(RoundedCornerShape(8.dp)).background(palette.surface).padding(2.dp),
                 ) {
-                    listOf("List" to false, "Bento" to true).forEach { (label, isBento) ->
-                        val active = bentoMode == isBento
+                    ViewMode.entries.forEach { mode ->
+                        val active = browserPrefs.viewMode == mode
                         Box(
                             modifier = Modifier
-                                .clip(RoundedCornerShape(7.dp))
+                                .clip(RoundedCornerShape(6.dp))
                                 .background(if (active) palette.surfaceRaised else Color.Transparent)
-                                .clickable { bentoMode = isBento }
-                                .padding(horizontal = 10.dp, vertical = 4.dp),
+                                .clickable {
+                                    scope.launch { BrowserPrefsStore.setViewMode(context, mode) }
+                                }
+                                .padding(horizontal = 8.dp, vertical = 3.dp),
                         ) {
-                            Text(label, color = if (active) palette.text else palette.muted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            Text(
+                                mode.label,
+                                color = if (active) palette.text else palette.muted,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
                         }
                     }
                 }
@@ -421,11 +633,11 @@ fun FilesScreen(
             errorNotice?.let { notice ->
                 Surface(
                     color = palette.surface,
-                    shape = RoundedCornerShape(12.dp),
+                    shape = RoundedCornerShape(10.dp),
                     border = BorderStroke(1.dp, palette.warning),
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
                 ) {
-                    Text(notice, color = palette.text, fontSize = 13.sp, modifier = Modifier.padding(12.dp))
+                    Text(notice, color = palette.text, fontSize = 12.5.sp, modifier = Modifier.padding(10.dp))
                 }
             }
 
@@ -435,13 +647,19 @@ fun FilesScreen(
                 else -> 88.dp
             }
 
-            if (bentoMode) {
+            if (browserPrefs.viewMode == ViewMode.BENTO) {
                 val bentoRows = remember(filtered) { buildBentoRows(filtered) }
                 LazyColumn(
-                    contentPadding = PaddingValues(start = 14.dp, end = 14.dp, bottom = bottomPad),
+                    state = listState,
+                    contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = bottomPad),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.fillMaxSize(),
                 ) {
+                    if (parentDir != null && !inSelectionMode) {
+                        item(key = "..", contentType = 99) {
+                            ParentDirRow(compact = false, onClick = { onNavigate(parentDir) })
+                        }
+                    }
                     items(
                         items = bentoRows,
                         key = { "${it.first().path}|${it.getOrNull(1)?.path ?: ""}" },
@@ -450,16 +668,28 @@ fun FilesScreen(
                         if (rowItems.size == 1) {
                             val item = rowItems[0]
                             val sel = item.path in selectedPaths
+                            val tileClick: () -> Unit = remember(item, inSelectionMode) {
+                                {
+                                    if (inSelectionMode) toggleSelect(item.path) else openItem(item)
+                                }
+                            }
+                            val tileLongClick: () -> Unit = remember(item, inSelectionMode) {
+                                {
+                                    if (!inSelectionMode) toggleSelect(item.path) else activeSheetItem = item
+                                }
+                            }
+                            val badgeClick: () -> Unit = remember(item.path) { { toggleSelect(item.path) } }
+                            val moreClick: () -> Unit = remember(item) { { activeSheetItem = item } }
                             BentoTile(
                                 item = item,
                                 wide = true,
                                 selected = sel,
                                 selectionMode = inSelectionMode,
                                 modifier = Modifier.fillMaxWidth(),
-                                onClick = { if (inSelectionMode) toggleSelect(item.path) else openItem(item) },
-                                onLongClick = { if (!inSelectionMode) toggleSelect(item.path) else activeSheetItem = item },
-                                onBadgeClick = { toggleSelect(item.path) },
-                                onMoreClick = { activeSheetItem = item },
+                                onClick = tileClick,
+                                onLongClick = tileLongClick,
+                                onBadgeClick = badgeClick,
+                                onMoreClick = moreClick,
                             )
                         } else {
                             Row(
@@ -468,16 +698,28 @@ fun FilesScreen(
                             ) {
                                 rowItems.forEach { item ->
                                     val sel = item.path in selectedPaths
+                                    val tileClick: () -> Unit = remember(item, inSelectionMode) {
+                                        {
+                                            if (inSelectionMode) toggleSelect(item.path) else openItem(item)
+                                        }
+                                    }
+                                    val tileLongClick: () -> Unit = remember(item, inSelectionMode) {
+                                        {
+                                            if (!inSelectionMode) toggleSelect(item.path) else activeSheetItem = item
+                                        }
+                                    }
+                                    val badgeClick: () -> Unit = remember(item.path) { { toggleSelect(item.path) } }
+                                    val moreClick: () -> Unit = remember(item) { { activeSheetItem = item } }
                                     BentoTile(
                                         item = item,
                                         wide = false,
                                         selected = sel,
                                         selectionMode = inSelectionMode,
                                         modifier = Modifier.weight(1f),
-                                        onClick = { if (inSelectionMode) toggleSelect(item.path) else openItem(item) },
-                                        onLongClick = { if (!inSelectionMode) toggleSelect(item.path) else activeSheetItem = item },
-                                        onBadgeClick = { toggleSelect(item.path) },
-                                        onMoreClick = { activeSheetItem = item },
+                                        onClick = tileClick,
+                                        onLongClick = tileLongClick,
+                                        onBadgeClick = badgeClick,
+                                        onMoreClick = moreClick,
                                     )
                                 }
                                 if (rowItems.size < 2) Spacer(Modifier.weight(1f))
@@ -487,9 +729,15 @@ fun FilesScreen(
                 }
             } else {
                 LazyColumn(
-                    contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = bottomPad),
+                    state = listState,
+                    contentPadding = PaddingValues(start = 10.dp, end = 10.dp, bottom = bottomPad),
                     modifier = Modifier.fillMaxSize(),
                 ) {
+                    if (parentDir != null && !inSelectionMode) {
+                        item(key = "..", contentType = 99) {
+                            ParentDirRow(compact = compact, onClick = { onNavigate(parentDir) })
+                        }
+                    }
                     items(
                         items = filtered,
                         key = { it.path },
@@ -508,6 +756,7 @@ fun FilesScreen(
                         val moreClick: () -> Unit = remember(item) { { activeSheetItem = item } }
                         FileRow(
                             item = item,
+                            compact = compact,
                             selected = sel,
                             selectionMode = inSelectionMode,
                             onClick = rowClick,
@@ -551,6 +800,7 @@ fun FilesScreen(
                         ShareHelper.shareFiles(context, files).onFailure {
                             onMessage(it.message ?: "Could not share selected items.")
                         }
+                        Unit
                     }
                     Box {
                         BatchActionBtn(Icons.Outlined.MoreVert, "More") { batchMoreOpen = true }
@@ -606,8 +856,10 @@ fun FilesScreen(
                             overflow = TextOverflow.Ellipsis,
                         )
                         TextButton(onClick = {
-                            val err = TransferManager.startPasteFromClipboard(context, currentDir)
-                            if (err != null) onMessage(err) else onOpenTransfers()
+                            runWithNotifPermission {
+                                val err = TransferManager.startPasteFromClipboard(context, currentDir)
+                                if (err != null) onMessage(err) else onOpenTransfers()
+                            }
                         }) {
                             Text(clip.pasteLabel, color = palette.accent, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                         }
@@ -670,7 +922,7 @@ fun FilesScreen(
         ) {
             Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 4.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    CategoryIconBadge(item.category, selected = false, onClick = {})
+                    CategoryIconBadge(item.category, selected = false, compact = false, onClick = {})
                     Spacer(Modifier.width(12.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Text(item.name, fontWeight = FontWeight.Bold, fontSize = 15.5.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -700,8 +952,20 @@ fun FilesScreen(
                     SheetActionRow(Icons.Outlined.Archive, "Extract here") {
                         activeSheetItem = null
                         val dest = File(item.path).parent ?: currentDir
-                        TransferManager.startExtract(context, item.path, dest, ConflictPolicy.OVERWRITE)
-                        onOpenTransfers()
+                        runWithNotifPermission {
+                            TransferManager.startExtract(context, item.path, dest, ConflictPolicy.OVERWRITE)
+                            onOpenTransfers()
+                        }
+                    }
+                }
+
+                if (item.isArchiveBrowseable) {
+                    SheetActionRow(Icons.Outlined.VerifiedUser, "Test archive") {
+                        activeSheetItem = null
+                        runWithNotifPermission {
+                            TransferManager.startTestArchive(context, item.path)
+                            onOpenTransfers()
+                        }
                     }
                 }
 
@@ -741,12 +1005,14 @@ fun FilesScreen(
                         ShareHelper.shareFiles(context, listOf(File(item.path))).onFailure {
                             onMessage(it.message ?: "Could not share file.")
                         }
+                        Unit
                     }
                     SheetActionRow(Icons.Outlined.OpenInNew, "Open with…") {
                         activeSheetItem = null
                         ExternalHandoff.openWith(context, File(item.path)).onFailure {
                             onMessage(it.message ?: "No app available to open this file.")
                         }
+                        Unit
                     }
                 }
                 SheetActionRow(Icons.Outlined.Info, "Properties") {
@@ -792,6 +1058,7 @@ fun FilesScreen(
                             when (res) {
                                 is StorageResult.Ok -> {
                                     selectedPaths = emptySet()
+                                    DirectoryLoader.invalidate(currentDir)
                                     TransferManager.bumpRefresh()
                                     onMessage("Renamed to $next")
                                 }
@@ -823,6 +1090,7 @@ fun FilesScreen(
                                 }
                             }
                             selectedPaths = emptySet()
+                            DirectoryLoader.invalidate(currentDir)
                             TransferManager.bumpRefresh()
                             onMessage(if (failCount == 0) "Deleted $label" else "Failed to delete $failCount item(s)")
                             activeDialog = null
@@ -867,15 +1135,13 @@ fun FilesScreen(
                     TextButton(onClick = {
                         val clean = archiveBase.trim().ifEmpty { "archive" }
                         val outPath = File(currentDir, "$clean${selectedFmt.extension}").absolutePath
-                        TransferManager.startCreateArchive(
-                            context,
-                            outPath,
-                            selectedFmt,
-                            dlg.items.map { File(it.path) },
-                        )
+                        val srcFiles = dlg.items.map { File(it.path) }
                         selectedPaths = emptySet()
                         activeDialog = null
-                        onOpenTransfers()
+                        runWithNotifPermission {
+                            TransferManager.startCreateArchive(context, outPath, selectedFmt, srcFiles)
+                            onOpenTransfers()
+                        }
                     }) { Text("Create", color = palette.accent, fontWeight = FontWeight.Bold) }
                 },
                 dismissButton = { TextButton(onClick = { activeDialog = null }) { Text("Cancel", color = palette.muted) } },
@@ -910,6 +1176,7 @@ fun FilesScreen(
                         if (clean.isEmpty() || clean.contains('/')) return@TextButton
                         scope.launch {
                             val res = withContext(Dispatchers.IO) { storage.mkdirs(File(currentDir, clean).absolutePath) }
+                            DirectoryLoader.invalidate(currentDir)
                             TransferManager.bumpRefresh()
                             onMessage(if (res is StorageResult.Ok) "Created '$clean'" else "Could not create folder")
                             activeDialog = null
@@ -934,6 +1201,7 @@ fun FilesScreen(
                             val ok = withContext(Dispatchers.IO) {
                                 runCatching { File(currentDir, clean).createNewFile() }.getOrDefault(false)
                             }
+                            DirectoryLoader.invalidate(currentDir)
                             TransferManager.bumpRefresh()
                             onMessage(if (ok) "Created '$clean'" else "File already exists or permission denied")
                             activeDialog = null
@@ -1030,6 +1298,40 @@ private fun buildBentoRows(items: List<FileUiItem>): List<List<FileUiItem>> {
     return rows
 }
 
+@Composable
+private fun ParentDirRow(compact: Boolean, onClick: () -> Unit) {
+    val palette = LocalCrimsonPalette.current
+    val vPad = if (compact) 7.dp else 10.dp
+    val badgeSize = if (compact) 32.dp else 38.dp
+    val iconSize = if (compact) 18.dp else 20.dp
+    Surface(
+        color = palette.surface,
+        border = BorderStroke(0.5.dp, palette.border),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(start = 10.dp, end = 12.dp, top = vPad, bottom = vPad),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(badgeSize)
+                    .clip(RoundedCornerShape(if (compact) 8.dp else 10.dp))
+                    .background(palette.bg),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(Icons.Outlined.Folder, contentDescription = null, tint = palette.accent, modifier = Modifier.size(iconSize))
+            }
+            Spacer(Modifier.width(if (compact) 10.dp else 12.dp))
+            Text("..", color = palette.text, fontWeight = FontWeight.Bold, fontSize = if (compact) 13.5.sp else 14.sp)
+            Spacer(Modifier.width(8.dp))
+            Text("Parent folder", color = palette.muted, fontSize = if (compact) 11.sp else 11.5.sp)
+        }
+    }
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun BentoTile(
@@ -1054,7 +1356,7 @@ private fun BentoTile(
     ) {
         if (wide) {
             Row(modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 12.dp, bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                CategoryIconBadge(item.category, selected, onBadgeClick)
+                CategoryIconBadge(item.category, selected, compact = false, onClick = onBadgeClick)
                 Spacer(Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(item.name, color = palette.text, fontWeight = FontWeight.SemiBold, fontSize = 13.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -1069,7 +1371,7 @@ private fun BentoTile(
         } else {
             Column(modifier = Modifier.padding(start = 12.dp, end = 6.dp, top = 12.dp, bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    CategoryIconBadge(item.category, selected, onBadgeClick)
+                    CategoryIconBadge(item.category, selected, compact = false, onClick = onBadgeClick)
                     if (!selectionMode) {
                         IconButton(onClick = onMoreClick, modifier = Modifier.size(28.dp)) {
                             Icon(Icons.Outlined.MoreVert, contentDescription = "More", tint = palette.muted, modifier = Modifier.size(16.dp))
@@ -1089,6 +1391,7 @@ private fun BentoTile(
 @Composable
 private fun FileRow(
     item: FileUiItem,
+    compact: Boolean,
     selected: Boolean,
     selectionMode: Boolean,
     onClick: () -> Unit,
@@ -1097,6 +1400,7 @@ private fun FileRow(
     onMoreClick: () -> Unit,
 ) {
     val palette = LocalCrimsonPalette.current
+    val vPad = if (compact) 6.dp else 10.dp
     Surface(
         color = if (selected) palette.accentSoft else palette.surface,
         border = BorderStroke(0.5.dp, if (selected) palette.accent else palette.border),
@@ -1105,20 +1409,33 @@ private fun FileRow(
             .combinedClickable(onClick = onClick, onLongClick = onLongClick),
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp, top = 10.dp, bottom = 10.dp),
+            modifier = Modifier.fillMaxWidth().padding(start = 10.dp, end = 2.dp, top = vPad, bottom = vPad),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            CategoryIconBadge(item.category, selected, onBadgeClick)
-            Spacer(Modifier.width(12.dp))
+            CategoryIconBadge(item.category, selected, compact = compact, onClick = onBadgeClick)
+            Spacer(Modifier.width(if (compact) 10.dp else 12.dp))
             Column(modifier = Modifier.weight(1f)) {
-                Text(item.name, color = palette.text, fontWeight = FontWeight.Medium, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(item.subtitleText, color = palette.muted, fontSize = 11.5.sp, fontFamily = FontFamily.Monospace)
+                Text(
+                    item.name,
+                    color = palette.text,
+                    fontWeight = FontWeight.Medium,
+                    fontSize = if (compact) 13.sp else 14.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    item.subtitleText,
+                    color = palette.muted,
+                    fontSize = if (compact) 10.5.sp else 11.5.sp,
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 1,
+                )
             }
             if (item.showChevron && !selectionMode) {
-                Text("›", color = palette.muted, fontSize = 18.sp, modifier = Modifier.padding(horizontal = 4.dp))
+                Text("›", color = palette.muted, fontSize = 17.sp, modifier = Modifier.padding(horizontal = 3.dp))
             }
             if (!selectionMode) {
-                IconButton(onClick = onMoreClick, modifier = Modifier.size(36.dp)) {
+                IconButton(onClick = onMoreClick, modifier = Modifier.size(if (compact) 32.dp else 36.dp)) {
                     Icon(Icons.Outlined.MoreVert, contentDescription = "Actions", tint = palette.muted, modifier = Modifier.size(18.dp))
                 }
             }
@@ -1130,6 +1447,7 @@ private fun FileRow(
 private fun CategoryIconBadge(
     category: FileCategory,
     selected: Boolean,
+    compact: Boolean,
     onClick: () -> Unit,
 ) {
     val palette = LocalCrimsonPalette.current
@@ -1145,10 +1463,12 @@ private fun CategoryIconBadge(
         FileCategory.CODE_CONFIG -> Icons.Outlined.Code to Color(0xFFA78BFA)
         FileCategory.GENERIC -> Icons.Outlined.Description to palette.muted
     }
+    val boxSize = if (compact) 32.dp else 38.dp
+    val iconSize = if (compact) 18.dp else 20.dp
     Box(
         modifier = Modifier
-            .size(38.dp)
-            .clip(if (selected) CircleShape else RoundedCornerShape(10.dp))
+            .size(boxSize)
+            .clip(if (selected) CircleShape else RoundedCornerShape(if (compact) 8.dp else 10.dp))
             .background(if (selected) palette.accent else palette.bg)
             .clickable(onClick = onClick),
         contentAlignment = Alignment.Center,
@@ -1157,7 +1477,7 @@ private fun CategoryIconBadge(
             imageVector = if (selected) Icons.Outlined.Check else icon,
             contentDescription = null,
             tint = if (selected) palette.onAccent else tint,
-            modifier = Modifier.size(20.dp),
+            modifier = Modifier.size(iconSize),
         )
     }
 }

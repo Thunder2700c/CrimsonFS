@@ -13,6 +13,7 @@ import androidx.core.app.NotificationCompat
 import dev.crimsonfs.R
 import dev.crimsonfs.core.ConflictPolicy
 import dev.crimsonfs.core.CrimsonNative
+import dev.crimsonfs.core.DirectoryLoader
 import dev.crimsonfs.core.FileClipboard
 import dev.crimsonfs.core.FileOps
 import dev.crimsonfs.core.OutputFormat
@@ -90,6 +91,11 @@ class ArchiveTransferService : Service() {
                 val sources = intent.getStringArrayListExtra(EXTRA_SOURCES) ?: return START_NOT_STICKY
                 val destDir = intent.getStringExtra(EXTRA_DEST) ?: return START_NOT_STICKY
                 startCopyOrMove(sources, destDir, isMove)
+            }
+            ACTION_TEST_ARCHIVE -> {
+                cancelRequested.set(false)
+                val archivePath = intent.getStringExtra(EXTRA_ARCHIVE) ?: return START_NOT_STICKY
+                startTestArchive(archivePath)
             }
         }
         return START_NOT_STICKY
@@ -449,7 +455,35 @@ class ArchiveTransferService : Service() {
         }
     }
 
+    private fun startTestArchive(archivePath: String) {
+        val archiveName = File(archivePath).name
+        startForeground(NOTIF_ID, buildNotification("Testing $archiveName…", "Checking integrity & safety…", 0, indeterminate = true))
+        TransferManager.updateJob(
+            TransferJobState(active = true, title = "Testing $archiveName", statusText = "Testing…"),
+        )
+        scope.launch {
+            if (!CrimsonNative.isLoaded) {
+                finishJob("Native CrimsonFS engine is unavailable on this build.", isError = true)
+                return@launch
+            }
+            val cancelH = CrimsonNative.nativeCancelCreate()
+            activeCancelHandle = cancelH
+            val outBytes = LongArray(1)
+            val rc = CrimsonNative.nativeStreamTestArchive(archivePath.encodeToByteArray(), cancelH, outBytes)
+            activeCancelHandle = 0L
+            CrimsonNative.nativeCancelDestroy(cancelH)
+            when (rc) {
+                0 -> finishJob("OK · ${FileOps.formatBytes(outBytes[0])} verified", isError = false, totalDone = outBytes[0])
+                -4 -> finishJob("Test cancelled", isError = false)
+                -3 -> finishJob("Unsafe entry path detected (zip-slip blocked)", isError = true)
+                else -> finishJob("Archive test failed (code $rc)", isError = true)
+            }
+        }
+    }
+
     private fun finishJob(message: String, isError: Boolean, totalDone: Long = TransferManager.jobState.value.bytesDone) {
+        DirectoryLoader.invalidate()
+        TransferManager.bumpRefresh()
         TransferManager.updateJob(
             TransferManager.jobState.value.copy(
                 active = false,
@@ -508,6 +542,7 @@ class ArchiveTransferService : Service() {
         private const val ACTION_CREATE_ARCHIVE = "dev.crimsonfs.action.CREATE_ARCHIVE"
         private const val ACTION_COPY = "dev.crimsonfs.action.COPY"
         private const val ACTION_MOVE = "dev.crimsonfs.action.MOVE"
+        private const val ACTION_TEST_ARCHIVE = "dev.crimsonfs.action.TEST_ARCHIVE"
         private const val ACTION_CANCEL = "dev.crimsonfs.action.CANCEL"
         private const val EXTRA_ARCHIVE = "archive"
         private const val EXTRA_DEST = "dest"
@@ -567,6 +602,16 @@ class ArchiveTransferService : Service() {
                     action = ACTION_MOVE
                     putStringArrayListExtra(EXTRA_SOURCES, sourcePaths)
                     putExtra(EXTRA_DEST, destDir)
+                },
+            )
+        }
+
+        fun enqueueTestArchive(context: Context, archivePath: String) {
+            startServiceCompat(
+                context,
+                Intent(context, ArchiveTransferService::class.java).apply {
+                    action = ACTION_TEST_ARCHIVE
+                    putExtra(EXTRA_ARCHIVE, archivePath)
                 },
             )
         }

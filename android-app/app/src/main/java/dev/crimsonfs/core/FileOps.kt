@@ -144,6 +144,7 @@ object FileOps {
 
     fun formatBytes(bytes: Long): String = when {
         bytes < 0L -> "0 B"
+        bytes >= 1_099_511_627_776L -> String.format(Locale.US, "%.2f TB", bytes / 1_099_511_627_776.0)
         bytes >= 1_073_741_824L -> String.format(Locale.US, "%.1f GB", bytes / 1_073_741_824.0)
         bytes >= 1_048_576L -> String.format(Locale.US, "%.1f MB", bytes / 1_048_576.0)
         bytes >= 1024L -> String.format(Locale.US, "%.0f KB", bytes / 1024.0)
@@ -193,4 +194,92 @@ object FileOps {
 
     fun uniqueSiblingFile(parent: File, desiredName: String): File =
         File(parent, autoNumberedName(desiredName) { File(parent, it).exists() })
+
+    /**
+     * Resolve parent folder for Back / Up navigation.
+     * Stops cleanly at `internalRoot` so users never land in unreadable `/storage/emulated`.
+     */
+    fun parentDirOf(currentDir: String, internalRoot: String): String? {
+        val cur = normalizePosix(currentDir)
+        val root = normalizePosix(internalRoot)
+        if (cur == root || cur == "/") return null
+        val slash = cur.lastIndexOf('/')
+        if (slash <= 0) return null
+        val parent = cur.substring(0, slash)
+        // Guard against escaping from `/storage/emulated/0` into unreadable `/storage/emulated`.
+        if (cur.startsWith("$root/") && parent.length < root.length) return root
+        return parent
+    }
+
+    /**
+     * Group flat archive entries into ZArchiver-style single-folder view at `currentPrefix`.
+     * `currentPrefix` is `""` at archive root, or `"textures/blocks/"` inside subfolders.
+     */
+    fun buildArchiveFolderView(
+        entries: List<ArchiveEntry>,
+        currentPrefix: String,
+    ): List<ArchiveBrowserRow> {
+        val normPrefix = currentPrefix.replace('\\', '/').trimStart('/').let {
+            if (it.isEmpty() || it.endsWith("/")) it else "$it/"
+        }
+        val folders = linkedMapOf<String, Pair<Int, Long>>() // name -> (itemCount, totalBytes)
+        val files = mutableListOf<ArchiveBrowserRow>()
+
+        for (e in entries) {
+            val clean = e.path.replace('\\', '/').trimStart('/')
+            if (clean.isEmpty() || !clean.startsWith(normPrefix)) continue
+            val rest = clean.removePrefix(normPrefix)
+            if (rest.isEmpty()) continue
+            val slash = rest.indexOf('/')
+            if (slash >= 0) {
+                val folderName = rest.substring(0, slash)
+                val inner = rest.substring(slash + 1)
+                val prev = folders[folderName] ?: (0 to 0L)
+                if (inner.isEmpty()) {
+                    folders[folderName] = prev
+                } else {
+                    folders[folderName] = (prev.first + 1) to (prev.second + if (e.isDir) 0L else e.sizeBytes)
+                }
+            } else if (e.isDir) {
+                folders.putIfAbsent(rest, 0 to 0L)
+            } else {
+                files += ArchiveBrowserRow(
+                    name = rest,
+                    fullPath = clean,
+                    isDir = false,
+                    sizeBytes = e.sizeBytes,
+                    childCount = 0,
+                )
+            }
+        }
+
+        val folderRows = folders.entries
+            .sortedBy { it.key.lowercase(Locale.ROOT) }
+            .map { (name, stats) ->
+                ArchiveBrowserRow(
+                    name = name,
+                    fullPath = "$normPrefix$name/",
+                    isDir = true,
+                    sizeBytes = stats.second,
+                    childCount = stats.first,
+                )
+            }
+        val fileRows = files.sortedBy { it.name.lowercase(Locale.ROOT) }
+        return folderRows + fileRows
+    }
+
+    fun parentArchivePrefix(currentPrefix: String): String {
+        val clean = currentPrefix.replace('\\', '/').trim('/')
+        if (clean.isEmpty()) return ""
+        val slash = clean.lastIndexOf('/')
+        return if (slash < 0) "" else clean.substring(0, slash + 1)
+    }
 }
+
+data class ArchiveBrowserRow(
+    val name: String,
+    val fullPath: String,
+    val isDir: Boolean,
+    val sizeBytes: Long,
+    val childCount: Int,
+)

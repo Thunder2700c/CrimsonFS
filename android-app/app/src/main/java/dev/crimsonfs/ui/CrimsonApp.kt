@@ -1,10 +1,12 @@
 package dev.crimsonfs.ui
 
+import android.app.Activity
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.Settings
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -26,7 +28,9 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -35,6 +39,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import dev.crimsonfs.core.BrowserPrefs
+import dev.crimsonfs.core.BrowserPrefsStore
 import dev.crimsonfs.ui.screens.ArchiveScreen
 import dev.crimsonfs.ui.screens.FilesScreen
 import dev.crimsonfs.ui.screens.TextEditorDialog
@@ -60,10 +66,14 @@ fun CrimsonApp(themePrefs: ThemePrefs) {
     val snackbar = remember { SnackbarHostState() }
 
     val internalRoot = remember { Environment.getExternalStorageDirectory().absolutePath }
+    val browserPrefs by BrowserPrefsStore.flow(context).collectAsState(initial = BrowserPrefs())
+    val scrollMemory = remember { mutableMapOf<String, Pair<Int, Int>>() }
+
     var currentTab by remember { mutableStateOf(AppTab.FILES) }
     var currentDir by remember { mutableStateOf(internalRoot) }
     var openArchivePath by remember { mutableStateOf<String?>(null) }
     var editingFile by remember { mutableStateOf<File?>(null) }
+    var lastBackPressMs by remember { mutableLongStateOf(0L) }
 
     val bookmarks = remember(internalRoot) {
         listOf(
@@ -73,6 +83,24 @@ fun CrimsonApp(themePrefs: ThemePrefs) {
             "Android / obb" to "$internalRoot/Android/obb",
             "Minecraft worlds" to "$internalRoot/games/com.mojang",
         )
+    }
+
+    // Return to Files tab on Back when on Transfers or Themes.
+    BackHandler(enabled = !drawerState.isOpen && currentTab != AppTab.FILES) {
+        currentTab = AppTab.FILES
+    }
+
+    val handleRootBack: () -> Unit = remember(context, scope, snackbar) {
+        {
+            val now = System.currentTimeMillis()
+            if (now - lastBackPressMs < 2000L) {
+                (context as? Activity)?.finish()
+            } else {
+                lastBackPressMs = now
+                scope.launch { snackbar.showSnackbar("Press back again to exit") }
+            }
+            Unit
+        }
     }
 
     ModalNavigationDrawer(
@@ -165,7 +193,7 @@ fun CrimsonApp(themePrefs: ThemePrefs) {
                             ArchiveScreen(
                                 archivePath = arch,
                                 onBack = { openArchivePath = null },
-                                onStartExtract = {
+                                onStartTransfer = {
                                     openArchivePath = null
                                     currentTab = AppTab.TRANSFERS
                                 },
@@ -175,7 +203,10 @@ fun CrimsonApp(themePrefs: ThemePrefs) {
                             FilesScreen(
                                 currentDir = currentDir,
                                 internalRoot = internalRoot,
+                                browserPrefs = browserPrefs,
+                                scrollMemory = scrollMemory,
                                 onNavigate = { currentDir = it },
+                                onRequestExit = handleRootBack,
                                 onOpenDrawer = { scope.launch { drawerState.open() } },
                                 onOpenArchive = { openArchivePath = it },
                                 onOpenTransfers = { currentTab = AppTab.TRANSFERS },
@@ -201,5 +232,11 @@ fun CrimsonApp(themePrefs: ThemePrefs) {
                 scope.launch { snackbar.showSnackbar(msg) }
             },
         )
+    }
+
+    // Registered AFTER ModalNavigationDrawer content so an open drawer consumes Back
+    // before FilesScreen / ArchiveScreen BackHandlers.
+    BackHandler(enabled = drawerState.isOpen) {
+        scope.launch { drawerState.close() }
     }
 }

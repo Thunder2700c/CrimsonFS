@@ -73,6 +73,10 @@ object TransferManager {
         ArchiveTransferService.enqueueExtract(context, archivePath, destDir, policy)
     }
 
+    fun startTestArchive(context: Context, archivePath: String) {
+        ArchiveTransferService.enqueueTestArchive(context, archivePath)
+    }
+
     fun startCreateArchive(
         context: Context,
         outPath: String,
