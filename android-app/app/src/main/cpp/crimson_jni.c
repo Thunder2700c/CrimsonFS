@@ -2,7 +2,6 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include "crimson_core.h"
-#include "crimson_archive.h"
 
 static jbyte *pin_bytes(JNIEnv *env, jbyteArray arr, jsize *out_len) {
     if (!arr) return NULL;
@@ -29,7 +28,7 @@ Java_dev_crimsonfs_core_CrimsonNative_nativeClassifyPath(
 JNIEXPORT jlong JNICALL
 Java_dev_crimsonfs_core_CrimsonNative_nativeCancelCreate(JNIEnv *env, jobject thiz) {
     (void)env; (void)thiz;
-    return (jlong)crimson_cancel_create();
+    return (jlong)crimson_core_cancel_create();
 }
 
 JNIEXPORT void JNICALL
@@ -37,7 +36,7 @@ Java_dev_crimsonfs_core_CrimsonNative_nativeCancelSet(
     JNIEnv *env, jobject thiz, jlong handle, jboolean cancelled
 ) {
     (void)env; (void)thiz;
-    crimson_cancel_set((uint64_t)handle, cancelled ? 1 : 0);
+    crimson_core_cancel_set((uint64_t)handle, cancelled ? 1 : 0);
 }
 
 JNIEXPORT void JNICALL
@@ -45,13 +44,13 @@ Java_dev_crimsonfs_core_CrimsonNative_nativeCancelDestroy(
     JNIEnv *env, jobject thiz, jlong handle
 ) {
     (void)env; (void)thiz;
-    crimson_cancel_destroy((uint64_t)handle);
+    crimson_core_cancel_destroy((uint64_t)handle);
 }
 
 JNIEXPORT jlong JNICALL
 Java_dev_crimsonfs_core_CrimsonNative_nativeProgressCreate(JNIEnv *env, jobject thiz) {
     (void)env; (void)thiz;
-    return (jlong)crimson_progress_create();
+    return (jlong)crimson_core_progress_create();
 }
 
 JNIEXPORT jstring JNICALL
@@ -61,7 +60,7 @@ Java_dev_crimsonfs_core_CrimsonNative_nativeProgressRead(
     (void)thiz;
     uint8_t path_buf[1024];
     uint64_t path_len = 0, entry_bytes = 0, entry_total = 0, total_bytes = 0, chunks = 0;
-    int32_t rc = crimson_progress_read(
+    int32_t rc = crimson_core_progress_read(
         (uint64_t)handle,
         path_buf, sizeof(path_buf) - 1, &path_len,
         &entry_bytes, &entry_total, &total_bytes, &chunks
@@ -81,7 +80,7 @@ Java_dev_crimsonfs_core_CrimsonNative_nativeProgressDestroy(
     JNIEnv *env, jobject thiz, jlong handle
 ) {
     (void)env; (void)thiz;
-    crimson_progress_destroy((uint64_t)handle);
+    crimson_core_progress_destroy((uint64_t)handle);
 }
 
 JNIEXPORT jint JNICALL

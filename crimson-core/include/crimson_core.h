@@ -23,6 +23,12 @@ extern "C" {
 #endif
 
 extern int32_t crimson_classify_path(const uint8_t *path_utf8_ptr, size_t path_utf8_len);
+extern uint64_t crimson_core_cancel_create(void);
+extern void crimson_core_cancel_destroy(uint64_t handle);
+extern void crimson_core_cancel_set(uint64_t handle, int32_t cancelled);
+extern uint64_t crimson_core_progress_create(void);
+extern void crimson_core_progress_destroy(uint64_t handle);
+extern int32_t crimson_core_progress_read(uint64_t handle, uint8_t *out_path_ptr, size_t out_path_len, uint64_t *out_path_len_2, uint64_t *out_entry_bytes, uint64_t *out_entry_total, uint64_t *out_total_bytes, uint64_t *out_chunks_read);
 extern int32_t crimson_stream_create_archive(const uint8_t *out_path_utf8_ptr, size_t out_path_utf8_len, int32_t format_code, const uint8_t *manifest_utf8_ptr, size_t manifest_utf8_len, uint64_t cancel_handle, uint64_t progress_handle, uint64_t *out_bytes);
 extern int32_t crimson_stream_extract_all(const uint8_t *archive_path_utf8_ptr, size_t archive_path_utf8_len, const uint8_t *dest_dir_utf8_ptr, size_t dest_dir_utf8_len, int32_t policy_code, uint64_t *out_files, uint64_t *out_bytes, uint64_t *out_chunks);
 extern int32_t crimson_stream_extract_with_handles(const uint8_t *archive_path_utf8_ptr, size_t archive_path_utf8_len, const uint8_t *dest_dir_utf8_ptr, size_t dest_dir_utf8_len, int32_t policy_code, uint64_t cancel_handle, uint64_t progress_handle, uint64_t *out_files, uint64_t *out_bytes, uint64_t *out_chunks);

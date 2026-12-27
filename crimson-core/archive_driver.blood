@@ -17,6 +17,7 @@ extern service LibArchive {
     fn cancel_is_set(handle: u64) -> i32 = "crimson_cancel_is_set"
     fn cancel_destroy(handle: u64) = "crimson_cancel_destroy"
 
+    fn progress_create() -> u64 = "crimson_progress_create"
     fn progress_update(
         handle: u64,
         path: [u8],
@@ -25,6 +26,16 @@ extern service LibArchive {
         total_bytes: u64,
         chunks_read: u64,
     ) = "crimson_progress_update"
+    fn progress_read(
+        handle: u64,
+        mut out_path: [u8],
+        mut out_path_len: u64,
+        mut out_entry_bytes: u64,
+        mut out_entry_total: u64,
+        mut out_total_bytes: u64,
+        mut out_chunks_read: u64,
+    ) -> i32 = "crimson_progress_read"
+    fn progress_destroy(handle: u64) = "crimson_progress_destroy"
 
     fn open_read(path: [u8], block_size: u64) -> u64 = "crimson_la_open_read"
     fn next_entry(

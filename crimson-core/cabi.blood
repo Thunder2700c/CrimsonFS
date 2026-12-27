@@ -277,3 +277,67 @@ pub fn crimson_stream_create_archive(
         }
     }
 }
+
+/// C-ABI: allocate a cross-thread atomic cancel handle.
+@export("crimson_core_cancel_create")
+pub fn crimson_core_cancel_create() -> u64 {
+    provide { LibArchive } {
+        LibArchive.cancel_create()
+    }
+}
+
+/// C-ABI: set or clear a cross-thread atomic cancel handle.
+@export("crimson_core_cancel_set")
+pub fn crimson_core_cancel_set(handle: u64, cancelled: i32) {
+    provide { LibArchive } {
+        LibArchive.cancel_set(handle, cancelled)
+    }
+}
+
+/// C-ABI: release a cross-thread atomic cancel handle.
+@export("crimson_core_cancel_destroy")
+pub fn crimson_core_cancel_destroy(handle: u64) {
+    provide { LibArchive } {
+        LibArchive.cancel_destroy(handle)
+    }
+}
+
+/// C-ABI: allocate a thread-safe live progress snapshot handle.
+@export("crimson_core_progress_create")
+pub fn crimson_core_progress_create() -> u64 {
+    provide { LibArchive } {
+        LibArchive.progress_create()
+    }
+}
+
+/// C-ABI: read the latest live progress snapshot into caller-provided buffers.
+@export("crimson_core_progress_read")
+pub fn crimson_core_progress_read(
+    handle: u64,
+    mut out_path: [u8],
+    mut out_path_len: u64,
+    mut out_entry_bytes: u64,
+    mut out_entry_total: u64,
+    mut out_total_bytes: u64,
+    mut out_chunks_read: u64,
+) -> i32 {
+    provide { LibArchive } {
+        LibArchive.progress_read(
+            handle,
+            mut out_path,
+            mut out_path_len,
+            mut out_entry_bytes,
+            mut out_entry_total,
+            mut out_total_bytes,
+            mut out_chunks_read,
+        )
+    }
+}
+
+/// C-ABI: release a thread-safe live progress snapshot handle.
+@export("crimson_core_progress_destroy")
+pub fn crimson_core_progress_destroy(handle: u64) {
+    provide { LibArchive } {
+        LibArchive.progress_destroy(handle)
+    }
+}

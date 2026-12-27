@@ -33,6 +33,12 @@ Package {
             "crimson_stream_extract_all"
             "crimson_stream_extract_with_handles"
             "crimson_stream_create_archive"
+            "crimson_core_cancel_create"
+            "crimson_core_cancel_set"
+            "crimson_core_cancel_destroy"
+            "crimson_core_progress_create"
+            "crimson_core_progress_read"
+            "crimson_core_progress_destroy"
         ]
         common: Link {
             c_sources: ["c_src/crimson_archive.c"]
