@@ -47,7 +47,7 @@ jobs:
           blood lint
           mkdir -p include build
           blood build crimson_core --emit cdylib --emit-header include/crimson_core.h -o build/libcrimson_core.so
-          llvm-readelf -l build/libcrimson_core.so | grep -A 1 "LOAD"
+          readelf -l build/libcrimson_core.so | grep -A 1 "LOAD"
 
   build-android-apk:
     name: Cross-Compile arm64-v8a & Build APK
