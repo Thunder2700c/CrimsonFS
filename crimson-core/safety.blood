@@ -1,0 +1,89 @@
+namespace crimson_core
+
+/// Structured path/link safety violation raised before touching the destination filesystem.
+@derive(Copy, Eq, Show)
+pub enum SafetyError {
+    EmptyPath
+    ContainsNul
+    AbsolutePath
+    DrivePrefix
+    PathTraversal
+    EscapingSymlink
+}
+
+priv fn has_nul(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) == 0u8 { return true }
+    }
+    false
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+/// Canonicalize a relative archive entry path and reject zip-slip, absolute paths,
+/// drive prefixes, and embedded NUL bytes.
+/// Backslashes are normalized to `/` before segment validation.
+pub fn validate_entry_path(raw: str) -> str fails { SafetyError } {
+    if raw.is_empty() { fail .EmptyPath }
+    if has_nul(raw) { fail .ContainsNul }
+    if raw.byte(0u64) == 47u8 || raw.byte(0u64) == 92u8 { fail .AbsolutePath }
+    if raw.len() >= 2u64 && is_ascii_alpha(raw.byte(0u64)) && raw.byte(1u64) == 58u8 {
+        fail .DrivePrefix
+    }
+
+    let normalized: str = raw.replace("\\", "/")
+    let parts: Vec<str> = normalized.split("/")
+    let clean: Vec<str> = []
+    for p in parts {
+        if p.is_empty() || p == "." {
+            // Skip duplicate slashes and redundant `.` segments.
+        } else if p == ".." {
+            fail .PathTraversal
+        } else {
+            clean.push(p.clone())
+        }
+    }
+    if clean.is_empty() { fail .EmptyPath }
+    std.text.join(clean, "/")
+}
+
+/// Validate that a symlink at `entry_rel` pointing to `target` cannot escape the extraction root.
+pub fn validate_symlink_target(entry_rel: str, target: str) fails { SafetyError } {
+    if target.is_empty() { fail .EmptyPath }
+    if has_nul(target) { fail .ContainsNul }
+    if target.byte(0u64) == 47u8 || target.byte(0u64) == 92u8 { fail .AbsolutePath }
+    if target.len() >= 2u64 && is_ascii_alpha(target.byte(0u64)) && target.byte(1u64) == 58u8 {
+        fail .DrivePrefix
+    }
+
+    // Start from parent directory segments of the safe entry path.
+    let parent_parts: Vec<str> = entry_rel.split("/")
+    let depth: u64 = if parent_parts.len() > 1u64 { parent_parts.len() - 1u64 } else { 0u64 }
+
+    let tgt_norm: str = target.replace("\\", "/")
+    let tgt_parts: Vec<str> = tgt_norm.split("/")
+    for seg in tgt_parts {
+        if seg.is_empty() || seg == "." {
+            // No depth change.
+        } else if seg == ".." {
+            if depth == 0u64 { fail .EscapingSymlink }
+            depth -= 1u64
+        } else {
+            depth += 1u64
+        }
+    }
+}
+
+/// Extract the parent directory of a validated relative path (or `""` if at root).
+pub fn rel_parent(rel: str) -> str {
+    let n: u64 = rel.len()
+    let slash: Option<u64> = loop (i: u64 = n) {
+        if i == 0u64 { break .None }
+        if rel.byte(i - 1u64) == 47u8 { break .Some(i - 1u64) }
+        continue(i - 1u64)
+    }
+    let .Some(idx) = slash else { return "" }
+    rel[0u64..idx].clone()
+}

@@ -1,0 +1,279 @@
+namespace crimson_core
+
+pub const CABI_OK: i32 = 0
+pub const CABI_ERR_OPEN: i32 = -1
+pub const CABI_ERR_READ: i32 = -2
+pub const CABI_ERR_SAFETY: i32 = -3
+pub const CABI_ERR_CANCELLED: i32 = -4
+pub const CABI_ERR_CONFLICT: i32 = -5
+pub const CABI_ERR_IO: i32 = -6
+pub const CABI_ERR_UTF8: i32 = -7
+pub const CABI_ERR_WRITE: i32 = -8
+pub const CABI_ERR_UNSUPPORTED: i32 = -9
+pub const CABI_ERR_BUF_SMALL: i32 = -10
+
+priv fn map_archive_error(e: ArchiveError) -> i32 {
+    match e {
+        .OpenFailed { .. } => CABI_ERR_OPEN
+        .ReadFailed { .. } => CABI_ERR_READ
+        .WriteFailed { .. } => CABI_ERR_WRITE
+        .Safety { .. } => CABI_ERR_SAFETY
+        .Cancelled => CABI_ERR_CANCELLED
+        .Conflict { .. } => CABI_ERR_CONFLICT
+        .Io { .. } => CABI_ERR_IO
+        .InvalidUtf8 => CABI_ERR_UTF8
+        .UnsupportedFormat => CABI_ERR_UNSUPPORTED
+    }
+}
+
+priv fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8)
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b >= 32u8 {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34u8)
+}
+
+/// C-ABI: strict extension classification (`.zip` == 1 even for `pack.mcpack.zip`, `.mcpack` == 2).
+@export("crimson_classify_path")
+pub fn crimson_classify_path(path_utf8: [u8]) -> i32 {
+    let path: str = std.text.from_utf8_slice(path_utf8) catch {
+        std.Malformed { .. } => return CABI_ERR_UTF8
+    }
+    classify_path(path).code()
+}
+
+/// C-ABI: stream-count all entries in an archive file via `libarchive`.
+@export("crimson_stream_list_count")
+pub fn crimson_stream_list_count(archive_path_utf8: [u8], mut out_count: u64) -> i32 {
+    let path: str = std.text.from_utf8_slice(archive_path_utf8) catch {
+        std.Malformed { .. } => return CABI_ERR_UTF8
+    }
+    provide { LibArchive } {
+        try {
+            let entries = list_archive(path)?
+            out_count = entries.len()
+            CABI_OK
+        } catch {
+            e => map_archive_error(e)
+        }
+    }
+}
+
+/// C-ABI: pre-flight inspect (entry count, total uncompressed bytes, largest file, >4 GiB flag).
+@export("crimson_stream_inspect")
+pub fn crimson_stream_inspect(
+    archive_path_utf8: [u8],
+    mut out_entries: u64,
+    mut out_total_bytes: u64,
+    mut out_largest_bytes: u64,
+    mut out_over_4gib: u8,
+) -> i32 {
+    let path: str = std.text.from_utf8_slice(archive_path_utf8) catch {
+        std.Malformed { .. } => return CABI_ERR_UTF8
+    }
+    provide { LibArchive } {
+        try {
+            let s = inspect_archive(path)?
+            out_entries = s.entry_count
+            out_total_bytes = s.total_uncompressed_bytes
+            out_largest_bytes = s.largest_entry_bytes
+            out_over_4gib = if s.has_entry_over_4gib { 1u8 } else { 0u8 }
+            CABI_OK
+        } catch {
+            e => map_archive_error(e)
+        }
+    }
+}
+
+/// C-ABI: serialize archive entry listing to UTF-8 JSON for Android `ArchiveScreen`.
+@export("crimson_stream_list_json")
+pub fn crimson_stream_list_json(
+    archive_path_utf8: [u8],
+    mut out_json: [u8],
+    mut out_len: u64,
+) -> i32 {
+    let path: str = std.text.from_utf8_slice(archive_path_utf8) catch {
+        std.Malformed { .. } => return CABI_ERR_UTF8
+    }
+    provide { LibArchive } {
+        try {
+            let entries = list_archive(path)?
+            let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+            buf.push_byte(91u8)
+            for i in 0u64..entries.len() {
+                if i > 0u64 { buf.push_byte(44u8) }
+                let e = entries[i]
+                buf.push_str("{\"path\":")
+                push_json_escaped(mut buf, e.path)
+                buf.push_str(",\"size\":")
+                buf.push_u64(e.size)
+                buf.push_str(",\"isDir\":")
+                buf.push_str(if e.is_dir { "true" } else { "false" })
+                buf.push_str(",\"isSymlink\":")
+                buf.push_str(if e.is_symlink { "true" } else { "false" })
+                buf.push_byte(125u8)
+            }
+            buf.push_byte(93u8)
+            let v: [u8] = buf.view_of()
+            out_len = v.len()
+            if v.len() > out_json.len() {
+                return CABI_ERR_BUF_SMALL
+            }
+            for k in 0u64..v.len() {
+                out_json[k] = v[k]
+            }
+            CABI_OK
+        } catch {
+            e => map_archive_error(e)
+        }
+    }
+}
+
+/// C-ABI: integrity-test an archive (CRCs + path/symlink safety) without extracting to disk.
+@export("crimson_stream_test_archive")
+pub fn crimson_stream_test_archive(
+    archive_path_utf8: [u8],
+    cancel_handle: u64,
+    mut out_tested_bytes: u64,
+) -> i32 {
+    let path: str = std.text.from_utf8_slice(archive_path_utf8) catch {
+        std.Malformed { .. } => return CABI_ERR_UTF8
+    }
+    provide { LibArchive } {
+        try {
+            out_tested_bytes = test_archive(path, cancel_handle)?
+            CABI_OK
+        } catch {
+            e => map_archive_error(e)
+        }
+    }
+}
+
+/// C-ABI: stream-extract with cross-thread atomic cancel & live progress handles.
+@export("crimson_stream_extract_with_handles")
+pub fn crimson_stream_extract_with_handles(
+    archive_path_utf8: [u8],
+    dest_dir_utf8: [u8],
+    policy_code: i32,
+    cancel_handle: u64,
+    progress_handle: u64,
+    mut out_files: u64,
+    mut out_bytes: u64,
+    mut out_chunks: u64,
+) -> i32 {
+    let archive_path: str = std.text.from_utf8_slice(archive_path_utf8) catch {
+        std.Malformed { .. } => return CABI_ERR_UTF8
+    }
+    let dest_dir: str = std.text.from_utf8_slice(dest_dir_utf8) catch {
+        std.Malformed { .. } => return CABI_ERR_UTF8
+    }
+    let policy: ConflictPolicy = match policy_code {
+        1 => .Skip
+        2 => .Rename
+        3 => .Abort
+        _ => .Overwrite
+    }
+    let cancel: CancelToken = CancelToken { cancelled: false }
+    provide { LibArchive, std.sys.SystemFs } {
+        try {
+            let summary = extract_archive_streaming(
+                archive_path,
+                dest_dir,
+                policy,
+                STREAM_CHUNK_BYTES,
+                mut cancel,
+                cancel_handle,
+                progress_handle,
+                { _p => true },
+            )?
+            out_files = summary.files_extracted
+            out_bytes = summary.total_bytes
+            out_chunks = summary.chunks_read
+            CABI_OK
+        } catch {
+            e => map_archive_error(e)
+        }
+    }
+}
+
+/// C-ABI: convenience wrapper without external cancel/progress handles.
+@export("crimson_stream_extract_all")
+pub fn crimson_stream_extract_all(
+    archive_path_utf8: [u8],
+    dest_dir_utf8: [u8],
+    policy_code: i32,
+    mut out_files: u64,
+    mut out_bytes: u64,
+    mut out_chunks: u64,
+) -> i32 {
+    crimson_stream_extract_with_handles(
+        archive_path_utf8,
+        dest_dir_utf8,
+        policy_code,
+        0u64,
+        0u64,
+        mut out_files,
+        mut out_bytes,
+        mut out_chunks,
+    )
+}
+
+/// C-ABI: stream-create an archive from newline-delimited `rel_path|abs_path` lines.
+@export("crimson_stream_create_archive")
+pub fn crimson_stream_create_archive(
+    out_path_utf8: [u8],
+    format_code: i32,
+    manifest_utf8: [u8],
+    cancel_handle: u64,
+    progress_handle: u64,
+    mut out_bytes: u64,
+) -> i32 {
+    let out_path: str = std.text.from_utf8_slice(out_path_utf8) catch {
+        std.Malformed { .. } => return CABI_ERR_UTF8
+    }
+    let manifest: str = std.text.from_utf8_slice(manifest_utf8) catch {
+        std.Malformed { .. } => return CABI_ERR_UTF8
+    }
+    let .Some(fmt) = ArchiveFormat.from_code(format_code) else {
+        return CABI_ERR_UNSUPPORTED
+    }
+
+    let items: Vec<CreateItem> = []
+    for line in manifest.lines() {
+        if line.is_empty() { continue }
+        let sep_opt: Option<u64> = try { .Some(line.find("|")?) } catch { NotFound => .None }
+        let .Some(sep) = sep_opt else { return CABI_ERR_IO }
+        let rel: str = line[0u64..sep].clone()
+        let abs: str = line[(sep + 1u64)..line.len()].clone()
+        items.push(CreateItem { rel_path: rel, abs_path: abs, is_dir: false })
+    }
+
+    provide { LibArchive, std.sys.SystemFs } {
+        try {
+            out_bytes = create_archive_from_files(
+                out_path,
+                fmt,
+                items.view_of(),
+                cancel_handle,
+                progress_handle,
+            )?
+            CABI_OK
+        } catch {
+            e => map_archive_error(e)
+        }
+    }
+}

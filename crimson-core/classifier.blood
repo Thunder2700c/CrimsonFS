@@ -1,0 +1,108 @@
+namespace crimson_core
+
+/// Strict, deterministic file-type classification used across `crimson-core` and `android-app`.
+///
+/// Critical invariant:
+/// - Any path whose final extension is `.zip` (case-insensitive), including double extensions
+///   such as `addon.mcpack.zip` or `world.mcworld.zip`, is ALWAYS `ZipArchive`.
+/// - Only paths whose final extension is explicitly `.mcpack`, `.mcaddon`, `.mcworld`, or
+///   `.mctemplate` (with NO trailing `.zip`) classify as Minecraft pack types.
+@derive(Copy, Eq, Show)
+pub enum FileKind {
+    ZipArchive
+    MinecraftPack
+    MinecraftAddon
+    MinecraftWorld
+    MinecraftTemplate
+    OtherArchive
+    RegularFile
+}
+
+/// ASCII-only lowercase helper for case-insensitive extension matching.
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+/// Extract the final path segment's lowercase extension (including the leading `.`),
+/// or `""` if the basename has no extension or starts with a sole dot (e.g. `.gitignore`).
+pub fn final_extension_lower(path: str) -> str {
+    let n: u64 = path.len()
+    let base_start: u64 = loop (i: u64 = n) {
+        if i == 0u64 { break 0u64 }
+        let b: u8 = path.byte(i - 1u64)
+        if b == 47u8 || b == 92u8 { break i }
+        continue(i - 1u64)
+    }
+    let dot_pos: Option<u64> = loop (i: u64 = n) {
+        if i <= base_start { break .None }
+        let b: u8 = path.byte(i - 1u64)
+        if b == 46u8 {
+            if i - 1u64 == base_start { break .None }
+            break .Some(i - 1u64)
+        }
+        continue(i - 1u64)
+    }
+    let .Some(dot) = dot_pos else { return "" }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n - dot)
+    for i in dot..n {
+        out.push_byte(ascii_lower(path.byte(i)))
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => path[dot..n].clone()
+    }
+}
+
+/// Check if the lowercase path ends with one of the compound archive suffixes.
+priv fn ends_with_ci(path: str, suffix_lower: str) -> bool {
+    let pn: u64 = path.len()
+    let sn: u64 = suffix_lower.len()
+    if sn > pn { return false }
+    let start: u64 = pn - sn
+    for i in 0u64..sn {
+        if ascii_lower(path.byte(start + i)) != suffix_lower.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+/// Classify a file path deterministically by its final extension.
+pub fn classify_path(path: str) -> FileKind {
+    let ext: str = final_extension_lower(path)
+    // Rule 1: `.zip` ALWAYS wins, regardless of earlier segments (e.g. `pack.mcpack.zip`).
+    if ext == ".zip" { return .ZipArchive }
+    // Rule 2: Explicit Minecraft Bedrock extensions ONLY when there is NO trailing `.zip`.
+    if ext == ".mcpack" { return .MinecraftPack }
+    if ext == ".mcaddon" { return .MinecraftAddon }
+    if ext == ".mcworld" { return .MinecraftWorld }
+    if ext == ".mctemplate" { return .MinecraftTemplate }
+    // Rule 3: Other recognized archive / compression formats.
+    if ends_with_ci(path, ".tar.gz")
+        || ends_with_ci(path, ".tar.zst")
+        || ends_with_ci(path, ".tar.xz")
+        || ends_with_ci(path, ".tar.lz4")
+        || ends_with_ci(path, ".tar.bz2")
+    {
+        return .OtherArchive
+    }
+    if ext == ".tar" || ext == ".tgz" || ext == ".tzst" || ext == ".txz"
+        || ext == ".gz" || ext == ".zst" || ext == ".xz" || ext == ".lz4"
+        || ext == ".sz" || ext == ".snappy" || ext == ".7z" || ext == ".iso"
+    {
+        return .OtherArchive
+    }
+    .RegularFile
+}
+
+/// Numeric code for C-ABI / JNI boundary.
+pub fn FileKind.code(k: FileKind) -> i32 {
+    match k {
+        .RegularFile => 0
+        .ZipArchive => 1
+        .MinecraftPack => 2
+        .MinecraftAddon => 3
+        .MinecraftWorld => 4
+        .MinecraftTemplate => 5
+        .OtherArchive => 6
+    }
+}

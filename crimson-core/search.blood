@@ -1,0 +1,121 @@
+namespace crimson_core
+
+/// Simple case-insensitive glob matcher supporting `*` (any run) and `?` (one byte).
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+pub fn glob_match_ci(pattern: str, text: str) -> bool {
+    let pn: u64 = pattern.len()
+    let tn: u64 = text.len()
+    let pi: u64 = 0u64
+    let ti: u64 = 0u64
+    let star_pi: Option<u64> = .None
+    let star_ti: u64 = 0u64
+
+    loop () {
+        if ti < tn {
+            let tc: u8 = ascii_lower_byte(text.byte(ti))
+            if pi < pn {
+                let pc: u8 = ascii_lower_byte(pattern.byte(pi))
+                if pc == 42u8 {
+                    star_pi = .Some(pi)
+                    star_ti = ti
+                    pi += 1u64
+                    continue
+                }
+                if pc == 63u8 || pc == tc {
+                    pi += 1u64
+                    ti += 1u64
+                    continue
+                }
+            }
+            if star_pi is .Some(sp) {
+                star_ti += 1u64
+                ti = star_ti
+                pi = sp + 1u64
+                continue
+            }
+            break false
+        }
+        break {
+            loop (k: u64 = pi) {
+                if k >= pn { break true }
+                if pattern.byte(k) != 42u8 { break false }
+                continue(k + 1u64)
+            }
+        }
+    }
+}
+
+priv fn contains_ci(haystack: str, needle: str) -> bool {
+    let hn: u64 = haystack.len()
+    let nn: u64 = needle.len()
+    if nn == 0u64 { return true }
+    if nn > hn { return false }
+    let limit: u64 = hn - nn
+    loop (i: u64 = 0u64) {
+        if i > limit { break false }
+        let matched: bool = loop (j: u64 = 0u64) {
+            if j >= nn { break true }
+            if ascii_lower_byte(haystack.byte(i + j)) != ascii_lower_byte(needle.byte(j)) {
+                break false
+            }
+            continue(j + 1u64)
+        }
+        if matched { break true }
+        continue(i + 1u64)
+    }
+}
+
+priv fn matches_query(name: str, query: str) -> bool {
+    if query.is_empty() { return true }
+    if query.contains("*") || query.contains("?") {
+        glob_match_ci(query, name)
+    } else {
+        contains_ci(name, query)
+    }
+}
+
+/// Live filesystem traversal search (unindexed, always reflects real disk state).
+/// Skips symlinks when recursing and enforces `max_depth` and `max_results`.
+pub fn live_search(
+    root_dir: str,
+    query: str,
+    max_depth: u64,
+    max_results: u64,
+) -> Vec<str> needs { std.sys.Fs } {
+    let results: Vec<str> = []
+    let stack_dirs: Vec<str> = [root_dir.clone()]
+    let stack_depths: Vec<u64> = [0u64]
+
+    while !stack_dirs.is_empty() && results.len() < max_results {
+        let dir_opt: Option<str> = try { .Some(stack_dirs.pop()?) } catch { NotFound => .None }
+        let depth_opt: Option<u64> = try { .Some(stack_depths.pop()?) } catch { NotFound => .None }
+        let .Some(dir) = dir_opt else { break }
+        let .Some(depth) = depth_opt else { break }
+        let entries_opt: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(dir)?) } catch { std.sys.IoError { .. } => .None }
+        let .Some(entries) = entries_opt else { continue }
+        for e in entries {
+            if results.len() >= max_results { break }
+            let name: str = e.name.clone()
+            let full: str = std.path.join(dir, name)
+            if matches_query(name, query) {
+                results.push(full.clone())
+            }
+            if depth < max_depth {
+                let st_res = try { std.sys.Fs.lstat(full)? }
+                match st_res {
+                    .Ok(st) => {
+                        if st.kind == .Dir {
+                            stack_dirs.push(full)
+                            stack_depths.push(depth + 1u64)
+                        }
+                    }
+                    .Err(_) => {}
+                }
+            }
+        }
+    }
+    results
+}

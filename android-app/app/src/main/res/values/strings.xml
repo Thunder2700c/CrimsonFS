@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">CrimsonFS</string>
+    <string name="notif_channel_transfers">File transfers</string>
+    <string name="notif_action_cancel">Cancel</string>
+</resources>

@@ -1,0 +1,13 @@
+CrimsonFS is a 100% open-source Android file manager and multi-gigabyte archive tool built with a Blood orchestrator engine, libarchive streaming (ZIP64, TAR, TAR.GZ, TAR.ZST, TAR.XZ, TAR.LZ4, 7z, ISO), and a Jetpack Compose Material 3 interface.
+
+Highlights:
+- Disk-to-disk streaming in fixed 256 KiB chunks for 2 GB to 100 GB+ archives
+- Strict extension rules: .zip always opens as a ZIP archive (even .mcpack.zip)
+- Direct Minecraft Bedrock import for explicit .mcpack, .mcaddon, .mcworld, and .mctemplate files
+- Validated APK, Split APK, and XAPK installer using Android PackageInstaller
+- Zip-slip protection, symlink escape blocking, atomic writes, and conflict policies
+- Background Foreground Service transfers with live progress, speed, and instant cancel
+- Pre-flight free space check (StatFs) and FAT32 4 GiB single-file guard
+- Standard, SAF (persisted URI), and optional Shizuku storage backends
+- 10 built-in Light, Dark, AMOLED, and character-inspired themes with custom background overlay
+- Zero proprietary SDKs, zero analytics, zero ads

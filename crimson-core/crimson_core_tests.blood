@@ -1,0 +1,170 @@
+namespace crimson_core
+
+test "strict extension classifier: .zip always wins over .mc*" {
+    assert classify_path("pack.mcpack.zip") == .ZipArchive
+    assert classify_path("PACK.MCPACK.ZIP") == .ZipArchive
+    assert classify_path("world.mcworld.zip") == .ZipArchive
+    assert classify_path("addon.mcaddon.zip") == .ZipArchive
+    assert classify_path("tpl.mctemplate.zip") == .ZipArchive
+    assert classify_path("/storage/emulated/0/Download/shaders.zip") == .ZipArchive
+
+    assert classify_path("pack.mcpack") == .MinecraftPack
+    assert classify_path("PACK.MCPACK") == .MinecraftPack
+    assert classify_path("bundle.mcaddon") == .MinecraftAddon
+    assert classify_path("survival.mcworld") == .MinecraftWorld
+    assert classify_path("starter.mctemplate") == .MinecraftTemplate
+
+    assert classify_path("game.tar.gz") == .OtherArchive
+    assert classify_path("backup.tar.zst") == .OtherArchive
+    assert classify_path("mod.7z") == .OtherArchive
+    assert classify_path("disc.iso") == .OtherArchive
+    assert classify_path("readme.txt") == .RegularFile
+    assert classify_path(".gitignore") == .RegularFile
+}
+
+test "safety: rejects zip-slip, absolute paths, drive prefixes, and escaping symlinks" {
+    assert validate_entry_path("assets/textures/stone.png")? == "assets/textures/stone.png"
+    assert validate_entry_path("./sub//file.bin")? == "sub/file.bin"
+
+    let bad_traversal: bool = try {
+        let _ = validate_entry_path("../escape.txt")?
+        false
+    } catch {
+        e => e == SafetyError.PathTraversal
+    }
+    assert bad_traversal
+
+    let bad_abs: bool = try {
+        let _ = validate_entry_path("/etc/passwd")?
+        false
+    } catch {
+        e => e == SafetyError.AbsolutePath
+    }
+    assert bad_abs
+
+    let bad_drive: bool = try {
+        let _ = validate_entry_path("C:/Windows/System32/cmd.exe")?
+        false
+    } catch {
+        e => e == SafetyError.DrivePrefix
+    }
+    assert bad_drive
+
+    validate_symlink_target("a/b/link", "../c/target")?
+
+    let bad_link: bool = try {
+        validate_symlink_target("a/link", "../../outside")?
+        false
+    } catch {
+        e => e == SafetyError.EscapingSymlink
+    }
+    assert bad_link
+}
+
+test "live search glob and substring matching" {
+    assert glob_match_ci("*.mcpack", "Shaders_v2.MCPACK")
+    assert glob_match_ci("pack_?.zip", "pack_1.zip")
+    assert !glob_match_ci("*.mcpack", "pack.mcpack.zip")
+}
+
+test "full round-trip: ZIP, TAR, TAR.GZ, TAR.ZST, conflict policies, atomic cancel, zip-slip" {
+    provide { std.sys.Host, LibArchive } {
+        let ver: str = backend_version()
+        assert ver.starts_with("libarchive")
+
+        let td = std.r#test.TempDir.with_prefix("crimson_full_")?
+        defer td.close_quiet()
+
+        let root: str = td.path()
+        let src_file: str = std.path.join(root, "source.bin")
+        let src_text: str = std.path.join(root, "manifest.json")
+        std.sys.Fs.write(src_file, Vec.filled<u8>(80_000u64, 65u8))?
+        std.sys.write_text(src_text, "{\"format_version\":2}")?
+
+        let items: Vec<CreateItem> = [
+            CreateItem { rel_path: "data/source.bin", abs_path: src_file.clone(), is_dir: false },
+            CreateItem { rel_path: "manifest.json", abs_path: src_text.clone(), is_dir: false },
+        ]
+
+        // 1. Streaming archive creation & round-trip across ZIP, TAR, TAR.GZ, TAR.ZST
+        let formats: Vec<ArchiveFormat> = [.Zip, .Tar, .TarGz, .TarZst]
+        let names: Vec<str> = ["out.zip", "out.tar", "out.tar.gz", "out.tar.zst"]
+        for fi in 0u64..formats.len() {
+            let ap: str = std.path.join(root, names[fi])
+            let written: u64 = create_archive_from_files(ap, formats[fi], items.view_of(), 0u64, 0u64)?
+            assert written == 80_020u64
+
+            let summary = inspect_archive(ap)?
+            assert summary.entry_count == 2u64
+            assert summary.total_uncompressed_bytes == 80_020u64
+            assert !summary.has_entry_over_4gib
+
+            let tested: u64 = test_archive(ap, 0u64)?
+            assert tested == 80_020u64
+
+            let dst: str = std.path.join(root, "ext_$fi")
+            let cancel: CancelToken = CancelToken { cancelled: false }
+            let ex = extract_archive_streaming(ap, dst, .Overwrite, 32_768u64, mut cancel, 0u64, 0u64, { _p => true })?
+            assert ex.files_extracted == 2u64
+            assert ex.total_bytes == 80_020u64
+            assert std.sys.Fs.read_text(std.path.join(dst, "manifest.json"))? == "{\"format_version\":2}"
+        }
+
+        // 2. Conflict policies: Skip, Rename, Abort
+        let zip_path: str = std.path.join(root, "out.zip")
+        let conf_dir: str = std.path.join(root, "ext_0")
+        let c_skip: CancelToken = CancelToken { cancelled: false }
+        let s_skip = extract_archive_streaming(zip_path, conf_dir, .Skip, 32_768u64, mut c_skip, 0u64, 0u64, { _p => true })?
+        assert s_skip.files_skipped == 2u64
+
+        let c_ren: CancelToken = CancelToken { cancelled: false }
+        let s_ren = extract_archive_streaming(zip_path, conf_dir, .Rename, 32_768u64, mut c_ren, 0u64, 0u64, { _p => true })?
+        assert s_ren.files_extracted == 2u64
+        assert std.sys.Fs.exists(std.path.join(conf_dir, "manifest.json (1)"))?
+
+        let c_abt: CancelToken = CancelToken { cancelled: false }
+        let aborted: bool = try {
+            let _ = extract_archive_streaming(zip_path, conf_dir, .Abort, 32_768u64, mut c_abt, 0u64, 0u64, { _p => true })?
+            false
+        } catch {
+            e => match e {
+                ArchiveError.Conflict { .. } => true
+                .OpenFailed { .. } | .ReadFailed { .. } | .WriteFailed { .. } | .Safety { .. } | .Cancelled | .Io { .. } | .InvalidUtf8 | .UnsupportedFormat => false
+            }
+        }
+        assert aborted
+
+        // 3. Atomic cross-thread cancel handle aborts cleanly before extracting
+        let ch: u64 = LibArchive.cancel_create()
+        defer LibArchive.cancel_destroy(ch)
+        LibArchive.cancel_set(ch, 1)
+        let c_hdl: CancelToken = CancelToken { cancelled: false }
+        let hdl_cancelled: bool = try {
+            let _ = extract_archive_streaming(zip_path, std.path.join(root, "cancelled"), .Overwrite, 32_768u64, mut c_hdl, ch, 0u64, { _p => true })?
+            false
+        } catch {
+            e => e == ArchiveError.Cancelled
+        }
+        assert hdl_cancelled
+
+        // 4. Zip-slip archive blocked before touching disk
+        let evil_zip: str = std.path.join(root, "evil.zip")
+        let cmd = std.sys.command("python3")
+        cmd.args.push("-c")
+        cmd.args.push("import zipfile; z=zipfile.ZipFile('$evil_zip','w'); z.writestr('../escape.txt', b'NO'); z.close()")
+        let _ = std.sys.Process.run(cmd)?
+        let c_slip: CancelToken = CancelToken { cancelled: false }
+        let blocked: bool = try {
+            let _ = extract_archive_streaming(evil_zip, std.path.join(root, "slip"), .Overwrite, 32_768u64, mut c_slip, 0u64, 0u64, { _p => true })?
+            false
+        } catch {
+            e => e == ArchiveError.Safety { reason: SafetyError.PathTraversal }
+        }
+        assert blocked
+        assert !std.sys.Fs.exists(std.path.join(root, "escape.txt"))?
+
+        // 5. Live search finds created archive files
+        let hits = live_search(root, "*.tar.*", 2u64, 20u64)
+        assert hits.len() == 2u64
+    }
+}

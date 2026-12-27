@@ -1,0 +1,203 @@
+name: Build CrimsonFS APK (arm64-v8a)
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  BLOOD_VERSION: "0.0.25"
+  NDK_VERSION: "28.0.13004108"
+  LIBARCHIVE_VERSION: "3.8.5"
+  ZSTD_VERSION: "1.5.7"
+  LZ4_VERSION: "1.10.0"
+
+jobs:
+  blood-core-check:
+    name: Blood Core Tests, Check & Lint (Linux)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install host toolchain and libarchive-dev
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld libarchive-dev zlib1g-dev libzstd-dev liblz4-dev liblzma-dev
+
+      - name: Install pinned Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          BLOOD_VERSION="v${{ env.BLOOD_VERSION }}" sh install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Verify versions
+        run: |
+          blood --version
+          clang --version | head -n 1
+
+      - name: Run blood test, check, lint, and host cdylib build
+        working-directory: crimson-core
+        run: |
+          blood test
+          blood check
+          blood lint
+          mkdir -p include build
+          blood build crimson_core --emit cdylib --emit-header include/crimson_core.h -o build/libcrimson_core.so
+          llvm-readelf -l build/libcrimson_core.so | grep -A 1 "LOAD"
+
+  build-android-apk:
+    name: Cross-Compile arm64-v8a & Build APK
+    needs: blood-core-check
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK & NDK r28
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platforms;android-36 build-tools;36.0.0 cmake;3.22.1 ndk;${{ env.NDK_VERSION }}"
+
+      - name: Install pinned Blood ${{ env.BLOOD_VERSION }} & Python Pillow
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld ninja-build curl python3-pil
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          BLOOD_VERSION="v${{ env.BLOOD_VERSION }}" sh install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Generate launcher & splash icons from master logo
+        run: |
+          if [ -f design/crimsonfs_logo.png ]; then
+            python3 tools/generate_icons.py --input design/crimsonfs_logo.png --res android-app/app/src/main/res --bg "#0B0B0F"
+          fi
+
+      - name: Cross-compile minimal FOSS libarchive (${{ env.LIBARCHIVE_VERSION }}) for arm64-v8a
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_SDK_ROOT }}/ndk/${{ env.NDK_VERSION }}
+        run: |
+          set -euo pipefail
+          OUT_JNILIBS="$PWD/android-app/app/src/main/jniLibs/arm64-v8a"
+          DEPS_ROOT="$RUNNER_TEMP/crimson-android-deps"
+          mkdir -p "$OUT_JNILIBS" "$DEPS_ROOT/src" "$DEPS_ROOT/prefix"
+
+          TOOLCHAIN="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake"
+          COMMON_CMAKE=(
+            -G Ninja
+            -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN"
+            -DANDROID_ABI=arm64-v8a
+            -DANDROID_PLATFORM=android-28
+            -DCMAKE_BUILD_TYPE=Release
+            -DCMAKE_INSTALL_PREFIX="$DEPS_ROOT/prefix"
+            -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-z,max-page-size=16384"
+          )
+
+          curl -fsSL "https://github.com/libarchive/libarchive/releases/download/v${LIBARCHIVE_VERSION}/libarchive-${LIBARCHIVE_VERSION}.tar.gz" | tar -xz -C "$DEPS_ROOT/src"
+          cmake -S "$DEPS_ROOT/src/libarchive-${LIBARCHIVE_VERSION}" -B "$DEPS_ROOT/build-libarchive" \
+            "${COMMON_CMAKE[@]}" \
+            -DBUILD_SHARED_LIBS=ON \
+            -DENABLE_TEST=OFF \
+            -DENABLE_TAR=OFF -DENABLE_CAT=OFF -DENABLE_CPIO=OFF -DENABLE_UNZIP=OFF \
+            -DENABLE_OPENSSL=OFF -DENABLE_LIBXML2=OFF -DENABLE_EXPAT=OFF \
+            -DENABLE_ACL=OFF -DENABLE_XATTR=OFF -DENABLE_BZIP2=OFF \
+            -DENABLE_ZLIB=ON -DENABLE_LZMA=ON -DENABLE_ZSTD=OFF -DENABLE_LZ4=OFF
+          cmake --build "$DEPS_ROOT/build-libarchive" --parallel
+          cmake --install "$DEPS_ROOT/build-libarchive"
+          cp "$DEPS_ROOT/prefix/lib/libarchive.so" "$OUT_JNILIBS/libarchive.so"
+
+      - name: Cross-compile Blood crimson-core for android-arm64
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_SDK_ROOT }}/ndk/${{ env.NDK_VERSION }}
+        working-directory: crimson-core
+        run: |
+          set -euo pipefail
+          OUT_SO="../android-app/app/src/main/jniLibs/arm64-v8a/libcrimson_core.so"
+          mkdir -p include "$(dirname "$OUT_SO")"
+          blood build crimson_core \
+            --emit cdylib \
+            --target android-arm64 \
+            --emit-header include/crimson_core.h \
+            -o "$OUT_SO"
+
+      - name: Audit FOSS-only Gradle dependencies
+        working-directory: android-app
+        run: |
+          set -euo pipefail
+          if [ ! -x ./gradlew ]; then
+            gradle wrapper --gradle-version 8.10.2
+          fi
+          DEPS=$(./gradlew :app:dependencies --configuration releaseRuntimeClasspath --no-daemon)
+          if echo "$DEPS" | grep -E "com\.google\.android\.gms|com\.google\.firebase|play-services|admob"; then
+            echo "ERROR: Proprietary SDK detected in transitive dependencies!" >&2
+            exit 1
+          fi
+          echo "FOSS dependency audit passed."
+
+      - name: Build Android APK
+        working-directory: android-app
+        env:
+          CRIMSONFS_KEYSTORE: ${{ secrets.CRIMSONFS_KEYSTORE_PATH }}
+          CRIMSONFS_KEYSTORE_PASSWORD: ${{ secrets.CRIMSONFS_KEYSTORE_PASSWORD }}
+          CRIMSONFS_KEY_ALIAS: ${{ secrets.CRIMSONFS_KEY_ALIAS }}
+          CRIMSONFS_KEY_PASSWORD: ${{ secrets.CRIMSONFS_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          ./gradlew assembleDebug --no-daemon
+          if [[ "${{ github.ref }}" == refs/tags/v* ]] && [ -n "${CRIMSONFS_KEYSTORE:-}" ]; then
+            ./gradlew assembleRelease --no-daemon
+          fi
+
+      - name: Verify 16 KiB ELF LOAD alignment on EVERY shipped .so
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_SDK_ROOT }}/ndk/${{ env.NDK_VERSION }}
+        run: |
+          set -euo pipefail
+          READELF="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          UNZIP_DIR="$RUNNER_TEMP/apk_libs"
+          mkdir -p "$UNZIP_DIR"
+          unzip -o android-app/app/build/outputs/apk/debug/app-debug.apk "lib/arm64-v8a/*.so" -d "$UNZIP_DIR"
+          python3 - "$READELF" "$UNZIP_DIR/lib/arm64-v8a" <<'PY'
+          import pathlib, re, subprocess, sys
+          readelf = sys.argv[1]
+          so_dir = pathlib.Path(sys.argv[2])
+          libs = sorted(so_dir.glob("*.so"))
+          if not libs:
+              sys.exit("ERROR: No .so files found in APK lib/arm64-v8a!")
+          failed = False
+          for lib in libs:
+              out = subprocess.check_output([readelf, "-l", str(lib)], text=True)
+              aligns = [int(m, 16) for m in re.findall(r"LOAD\s+.*?\s+(0x[0-9a-fA-F]+)\s*$", out, re.M)]
+              bad = [hex(a) for a in aligns if a < 0x4000]
+              print(f"{lib.name}: LOAD alignments={[hex(a) for a in aligns]}")
+              if not aligns or bad:
+                  print(f"  FAIL: alignment < 0x4000 (16 KiB): {bad}")
+                  failed = True
+          if failed:
+              sys.exit(1)
+          print("PASS: All shipped arm64-v8a .so files satisfy 16 KiB ELF alignment.")
+          PY
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: crimsonfs-arm64-apk
+          path: |
+            android-app/app/build/outputs/apk/debug/*.apk
+            android-app/app/build/outputs/apk/release/*.apk
+
+      - name: Attach APKs to GitHub Release on v* tags
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            android-app/app/build/outputs/apk/debug/*.apk
+            android-app/app/build/outputs/apk/release/*.apk

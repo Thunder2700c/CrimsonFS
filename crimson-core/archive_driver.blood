@@ -1,0 +1,714 @@
+namespace crimson_core
+
+/// Fixed chunk size used by the Blood orchestrator for disk-to-disk streaming (256 KiB).
+pub const STREAM_CHUNK_BYTES: u64 = 262_144
+
+/// FAT32 single-file ceiling (4 GiB - 1 byte).
+pub const FAT32_MAX_BYTES: u64 = 4_294_967_295
+
+priv const LA_OK: i32 = 0
+priv const LA_EOF: i32 = 1
+
+/// C FFI binding to the FOSS `libarchive` streaming shim (`c_src/crimson_archive.c`).
+/// Future `.rar` or custom C-FFI drivers plug in behind this same driver boundary.
+extern service LibArchive {
+    fn cancel_create() -> u64 = "crimson_cancel_create"
+    fn cancel_set(handle: u64, cancelled: i32) = "crimson_cancel_set"
+    fn cancel_is_set(handle: u64) -> i32 = "crimson_cancel_is_set"
+    fn cancel_destroy(handle: u64) = "crimson_cancel_destroy"
+
+    fn progress_update(
+        handle: u64,
+        path: [u8],
+        entry_bytes: u64,
+        entry_total: u64,
+        total_bytes: u64,
+        chunks_read: u64,
+    ) = "crimson_progress_update"
+
+    fn open_read(path: [u8], block_size: u64) -> u64 = "crimson_la_open_read"
+    fn next_entry(
+        handle: u64,
+        mut out_path: [u8],
+        mut out_path_len: u64,
+        mut out_size: u64,
+        mut out_is_dir: u8,
+        mut out_is_symlink: u8,
+        mut out_link: [u8],
+        mut out_link_len: u64,
+    ) -> i32 = "crimson_la_next_entry"
+    fn format_name(handle: u64, mut out_buf: [u8], mut out_len: u64) -> i32 = "crimson_la_format_name"
+    fn read_data_chunk(
+        handle: u64,
+        mut out_buf: [u8],
+        mut out_bytes_read: u64,
+    ) -> i32 = "crimson_la_read_data_chunk"
+    fn skip_data(handle: u64) -> i32 = "crimson_la_skip_data"
+    fn close_read(handle: u64) = "crimson_la_close_read"
+    fn last_error(handle: u64, mut out_msg: [u8], mut out_msg_len: u64) -> i32 = "crimson_la_last_error"
+    fn version_into(mut out_msg: [u8], mut out_msg_len: u64) -> i32 = "crimson_la_version_into"
+
+    fn open_write(path: [u8], format_code: i32) -> u64 = "crimson_la_open_write"
+    fn write_begin_entry(handle: u64, entry_path: [u8], size: u64, is_dir: u8) -> i32 = "crimson_la_write_begin_entry"
+    fn write_data_chunk(handle: u64, data: [u8]) -> i32 = "crimson_la_write_data_chunk"
+    fn write_end_entry(handle: u64) -> i32 = "crimson_la_write_end_entry"
+    fn close_write(handle: u64) -> i32 = "crimson_la_close_write"
+}
+
+/// Supported streaming output archive formats.
+@derive(Copy, Eq, Show)
+pub enum ArchiveFormat {
+    Zip
+    Tar
+    TarGz
+    TarZst
+    TarXz
+    TarLz4
+    RawGz
+    RawXz
+    RawLz4
+}
+
+pub fn ArchiveFormat.code(f: ArchiveFormat) -> i32 {
+    match f {
+        .Zip => 0
+        .Tar => 1
+        .TarGz => 2
+        .TarZst => 3
+        .TarXz => 4
+        .TarLz4 => 5
+        .RawGz => 6
+        .RawXz => 7
+        .RawLz4 => 8
+    }
+}
+
+pub fn ArchiveFormat.from_code(code: i32) -> Option<ArchiveFormat> {
+    match code {
+        0 => .Some(.Zip)
+        1 => .Some(.Tar)
+        2 => .Some(.TarGz)
+        3 => .Some(.TarZst)
+        4 => .Some(.TarXz)
+        5 => .Some(.TarLz4)
+        6 => .Some(.RawGz)
+        7 => .Some(.RawXz)
+        8 => .Some(.RawLz4)
+        _ => .None
+    }
+}
+
+/// Unified conflict policy for file extraction.
+@derive(Copy, Eq, Show)
+pub enum ConflictPolicy {
+    Overwrite
+    Skip
+    Rename
+    Abort
+}
+
+/// Structured error returned by streaming archive operations.
+@derive(Eq, Show)
+pub enum ArchiveError {
+    OpenFailed { path: str }
+    ReadFailed { detail: str }
+    WriteFailed { detail: str }
+    Safety { reason: SafetyError }
+    Cancelled
+    Conflict { path: str }
+    Io { message: str }
+    InvalidUtf8
+    UnsupportedFormat
+}
+
+/// Metadata for one entry inside any archive format.
+pub struct ArchiveEntry {
+    pub path: str
+    pub size: u64
+    pub is_dir: bool
+    pub is_symlink: bool
+    pub link_target: str
+}
+
+/// Pre-flight archive summary for Android `StatFs` free-space checks and FAT32 >4 GiB guard.
+pub struct ArchiveSummary {
+    pub format_name: str
+    pub entry_count: u64
+    pub total_uncompressed_bytes: u64
+    pub largest_entry_bytes: u64
+    pub has_entry_over_4gib: bool
+}
+
+/// Progress snapshot emitted on every streaming chunk.
+pub struct StreamProgress {
+    pub current_path: str
+    pub entry_bytes: u64
+    pub entry_total: u64
+    pub total_bytes: u64
+    pub chunks_read: u64
+}
+
+/// Summary returned upon completing a streaming extraction.
+@derive(Copy, Eq, Show)
+pub struct ExtractSummary {
+    pub files_extracted: u64
+    pub dirs_created: u64
+    pub symlinks_skipped: u64
+    pub files_skipped: u64
+    pub total_bytes: u64
+    pub chunks_read: u64
+}
+
+/// One source file pair for streaming archive creation.
+pub struct CreateItem {
+    pub rel_path: str
+    pub abs_path: str
+    pub is_dir: bool
+}
+
+/// Cooperative cancellation token checked on every streaming chunk.
+@derive(Copy)
+pub struct CancelToken {
+    pub cancelled: bool
+}
+
+priv fn read_last_error(handle: u64) -> str needs { LibArchive } {
+    let buf: Vec<u8> = Vec.filled<u8>(512u64, 0u8)
+    let len: u64 = 0u64
+    let _ = LibArchive.last_error(handle, mut buf.items.slice_mut(0u64, 512u64), mut len)
+    let clamped: u64 = if len > 512u64 { 512u64 } else { len }
+    std.text.from_utf8_slice(buf.view_of()[0u64..clamped]) catch {
+        std.Malformed { .. } => "libarchive error"
+    }
+}
+
+priv fn is_cancelled(cancel: CancelToken, cancel_handle: u64) -> bool needs { LibArchive } {
+    if cancel.cancelled { return true }
+    if cancel_handle != 0u64 && LibArchive.cancel_is_set(cancel_handle) != 0 {
+        return true
+    }
+    false
+}
+
+/// Query the linked `libarchive` version string through Blood FFI.
+pub fn backend_version() -> str needs { LibArchive } {
+    let buf: Vec<u8> = Vec.filled<u8>(128u64, 0u8)
+    let len: u64 = 0u64
+    let _ = LibArchive.version_into(mut buf.items.slice_mut(0u64, 128u64), mut len)
+    let clamped: u64 = if len > 128u64 { 128u64 } else { len }
+    std.text.from_utf8_slice(buf.view_of()[0u64..clamped]) catch {
+        std.Malformed { .. } => "unknown"
+    }
+}
+
+/// Pre-flight scan: counts entries, sums reported uncompressed bytes, and detects >4 GiB files
+/// without allocating entry payloads in RAM.
+pub fn inspect_archive(archive_path: str) -> ArchiveSummary needs { LibArchive } fails { ArchiveError } {
+    let pbytes: Vec<u8> = std.bytes.of_str(archive_path)
+    let handle: u64 = LibArchive.open_read(pbytes.view_of(), STREAM_CHUNK_BYTES)
+    if handle == 0u64 {
+        fail ArchiveError.OpenFailed { path: archive_path.clone() }
+    }
+    defer LibArchive.close_read(handle)
+
+    let path_buf: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    let link_buf: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    let fmt_buf: Vec<u8> = Vec.filled<u8>(128u64, 0u8)
+    let fmt_name: str = ""
+    let count: u64 = 0u64
+    let total: u64 = 0u64
+    let largest: u64 = 0u64
+    let over_4g: bool = false
+
+    loop () {
+        let path_len: u64 = 0u64
+        let size: u64 = 0u64
+        let is_dir_u8: u8 = 0u8
+        let is_sym_u8: u8 = 0u8
+        let link_len: u64 = 0u64
+        let rc: i32 = LibArchive.next_entry(
+            handle,
+            mut path_buf.items.slice_mut(0u64, 4096u64),
+            mut path_len,
+            mut size,
+            mut is_dir_u8,
+            mut is_sym_u8,
+            mut link_buf.items.slice_mut(0u64, 4096u64),
+            mut link_len,
+        )
+        if rc == LA_EOF { break }
+        if rc != LA_OK {
+            fail ArchiveError.ReadFailed { detail: read_last_error(handle) }
+        }
+        if count == 0u64 {
+            let flen: u64 = 0u64
+            let _ = LibArchive.format_name(handle, mut fmt_buf.items.slice_mut(0u64, 128u64), mut flen)
+            let fc: u64 = if flen > 128u64 { 128u64 } else { flen }
+            fmt_name = std.text.from_utf8_slice(fmt_buf.view_of()[0u64..fc]) catch {
+                std.Malformed { .. } => "unknown"
+            }
+        }
+        count += 1u64
+        if is_dir_u8 == 0u8 {
+            total += size
+            if size > largest { largest = size }
+            if size > FAT32_MAX_BYTES { over_4g = true }
+        }
+        let src_rc: i32 = LibArchive.skip_data(handle)
+        if src_rc != LA_OK {
+            fail ArchiveError.ReadFailed { detail: read_last_error(handle) }
+        }
+    }
+
+    ArchiveSummary {
+        format_name: fmt_name,
+        entry_count: count,
+        total_uncompressed_bytes: total,
+        largest_entry_bytes: largest,
+        has_entry_over_4gib: over_4g,
+    }
+}
+
+/// Stream-list all entries in `archive_path` without loading entry payloads into memory.
+pub fn list_archive(archive_path: str) -> Vec<ArchiveEntry> needs { LibArchive } fails { ArchiveError } {
+    let pbytes: Vec<u8> = std.bytes.of_str(archive_path)
+    let handle: u64 = LibArchive.open_read(pbytes.view_of(), STREAM_CHUNK_BYTES)
+    if handle == 0u64 {
+        fail ArchiveError.OpenFailed { path: archive_path.clone() }
+    }
+    defer LibArchive.close_read(handle)
+
+    let path_buf: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    let link_buf: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    let out: Vec<ArchiveEntry> = []
+
+    loop () {
+        let path_len: u64 = 0u64
+        let size: u64 = 0u64
+        let is_dir_u8: u8 = 0u8
+        let is_sym_u8: u8 = 0u8
+        let link_len: u64 = 0u64
+        let rc: i32 = LibArchive.next_entry(
+            handle,
+            mut path_buf.items.slice_mut(0u64, 4096u64),
+            mut path_len,
+            mut size,
+            mut is_dir_u8,
+            mut is_sym_u8,
+            mut link_buf.items.slice_mut(0u64, 4096u64),
+            mut link_len,
+        )
+        if rc == LA_EOF { break }
+        if rc != LA_OK {
+            fail ArchiveError.ReadFailed { detail: read_last_error(handle) }
+        }
+        let clamped_p: u64 = if path_len > 4096u64 { 4096u64 } else { path_len }
+        let entry_path: str = std.text.from_utf8_slice(path_buf.view_of()[0u64..clamped_p]) catch {
+            std.Malformed { .. } => fail ArchiveError.InvalidUtf8
+        }
+        let clamped_l: u64 = if link_len > 4096u64 { 4096u64 } else { link_len }
+        let link_target: str = if is_sym_u8 != 0u8 && clamped_l > 0u64 {
+            std.text.from_utf8_slice(link_buf.view_of()[0u64..clamped_l]) catch {
+                std.Malformed { .. } => fail ArchiveError.InvalidUtf8
+            }
+        } else {
+            ""
+        }
+        out.push(ArchiveEntry {
+            path: entry_path,
+            size: size,
+            is_dir: is_dir_u8 != 0u8,
+            is_symlink: is_sym_u8 != 0u8,
+            link_target: link_target,
+        })
+        let src_rc: i32 = LibArchive.skip_data(handle)
+        if src_rc != LA_OK {
+            fail ArchiveError.ReadFailed { detail: read_last_error(handle) }
+        }
+    }
+    out
+}
+
+/// Stream-test archive integrity (CRCs/checksums + path/symlink safety) without writing to disk.
+pub fn test_archive(
+    archive_path: str,
+    cancel_handle: u64,
+) -> u64 needs { LibArchive } fails { ArchiveError } {
+    let pbytes: Vec<u8> = std.bytes.of_str(archive_path)
+    let handle: u64 = LibArchive.open_read(pbytes.view_of(), STREAM_CHUNK_BYTES)
+    if handle == 0u64 {
+        fail ArchiveError.OpenFailed { path: archive_path.clone() }
+    }
+    defer LibArchive.close_read(handle)
+
+    let path_buf: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    let link_buf: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    let chunk_buf: Vec<u8> = Vec.filled<u8>(STREAM_CHUNK_BYTES, 0u8)
+    let tested_bytes: u64 = 0u64
+
+    loop () {
+        if cancel_handle != 0u64 && LibArchive.cancel_is_set(cancel_handle) != 0 {
+            fail ArchiveError.Cancelled
+        }
+        let path_len: u64 = 0u64
+        let size: u64 = 0u64
+        let is_dir_u8: u8 = 0u8
+        let is_sym_u8: u8 = 0u8
+        let link_len: u64 = 0u64
+        let rc: i32 = LibArchive.next_entry(
+            handle,
+            mut path_buf.items.slice_mut(0u64, 4096u64),
+            mut path_len,
+            mut size,
+            mut is_dir_u8,
+            mut is_sym_u8,
+            mut link_buf.items.slice_mut(0u64, 4096u64),
+            mut link_len,
+        )
+        if rc == LA_EOF { break }
+        if rc != LA_OK {
+            fail ArchiveError.ReadFailed { detail: read_last_error(handle) }
+        }
+        let clamped_p: u64 = if path_len > 4096u64 { 4096u64 } else { path_len }
+        let raw_path: str = std.text.from_utf8_slice(path_buf.view_of()[0u64..clamped_p]) catch {
+            std.Malformed { .. } => fail ArchiveError.InvalidUtf8
+        }
+        let safe_rel: str = validate_entry_path(raw_path) catch {
+            se => fail ArchiveError.Safety { reason: se }
+        }
+        if is_sym_u8 != 0u8 {
+            let clamped_l: u64 = if link_len > 4096u64 { 4096u64 } else { link_len }
+            let target: str = std.text.from_utf8_slice(link_buf.view_of()[0u64..clamped_l]) catch {
+                std.Malformed { .. } => fail ArchiveError.InvalidUtf8
+            }
+            validate_symlink_target(safe_rel, target) catch {
+                se => fail ArchiveError.Safety { reason: se }
+            }
+        }
+        if is_dir_u8 == 0u8 && is_sym_u8 == 0u8 {
+            loop () {
+                if cancel_handle != 0u64 && LibArchive.cancel_is_set(cancel_handle) != 0 {
+                    fail ArchiveError.Cancelled
+                }
+                let got: u64 = 0u64
+                let crc: i32 = LibArchive.read_data_chunk(
+                    handle,
+                    mut chunk_buf.items.slice_mut(0u64, STREAM_CHUNK_BYTES),
+                    mut got,
+                )
+                if crc < 0 {
+                    fail ArchiveError.ReadFailed { detail: read_last_error(handle) }
+                }
+                tested_bytes += got
+                if crc == LA_EOF { break }
+            }
+        }
+    }
+    tested_bytes
+}
+
+priv fn ensure_dirs(dir_path: str) needs { std.sys.Fs } fails { ArchiveError } {
+    std.sys.Fs.make_dir_all(dir_path) catch {
+        e => fail ArchiveError.Io { message: "$e" }
+    }
+}
+
+priv fn resolve_destination(
+    dest_path: str,
+    policy: ConflictPolicy,
+) -> Option<str> needs { std.sys.Fs } fails { ArchiveError } {
+    let ex: bool = std.sys.Fs.exists(dest_path) catch {
+        e => fail ArchiveError.Io { message: "$e" }
+    }
+    if !ex {
+        return .Some(dest_path.clone())
+    }
+    match policy {
+        .Overwrite => .Some(dest_path.clone())
+        .Skip => .None
+        .Abort => fail ArchiveError.Conflict { path: dest_path.clone() }
+        .Rename => {
+            loop (n: u64 = 1u64) {
+                let candidate: str = "$dest_path ($n)"
+                let exists_cand: bool = std.sys.Fs.exists(candidate) catch {
+                    e => fail ArchiveError.Io { message: "$e" }
+                }
+                if !exists_cand {
+                    break .Some(candidate)
+                }
+                continue(n + 1u64)
+            }
+        }
+    }
+}
+
+/// Stream-extract an archive strictly disk-to-disk in fixed `chunk_bytes` chunks
+/// (defaults to 256 KiB when `chunk_bytes == 0`).
+pub fn extract_archive_streaming(
+    archive_path: str,
+    dest_dir: str,
+    policy: ConflictPolicy,
+    chunk_bytes: u64,
+    mut cancel: CancelToken,
+    cancel_handle: u64,
+    progress_handle: u64,
+    on_progress: StreamProgress -> bool from { on_progress },
+) -> ExtractSummary needs { LibArchive, std.sys.Fs } fails { ArchiveError } {
+    let eff_chunk: u64 = if chunk_bytes == 0u64 { STREAM_CHUNK_BYTES } else { chunk_bytes }
+    let pbytes: Vec<u8> = std.bytes.of_str(archive_path)
+    let handle: u64 = LibArchive.open_read(pbytes.view_of(), eff_chunk)
+    if handle == 0u64 {
+        fail ArchiveError.OpenFailed { path: archive_path.clone() }
+    }
+    defer LibArchive.close_read(handle)
+
+    ensure_dirs(dest_dir)?
+
+    let path_buf: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    let link_buf: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    let chunk_buf: Vec<u8> = Vec.filled<u8>(eff_chunk, 0u8)
+
+    let files_extracted: u64 = 0u64
+    let dirs_created: u64 = 0u64
+    let symlinks_skipped: u64 = 0u64
+    let files_skipped: u64 = 0u64
+    let total_bytes: u64 = 0u64
+    let chunks_read: u64 = 0u64
+
+    loop () {
+        if is_cancelled(cancel, cancel_handle) { fail ArchiveError.Cancelled }
+
+        let path_len: u64 = 0u64
+        let entry_size: u64 = 0u64
+        let is_dir_u8: u8 = 0u8
+        let is_sym_u8: u8 = 0u8
+        let link_len: u64 = 0u64
+        let rc: i32 = LibArchive.next_entry(
+            handle,
+            mut path_buf.items.slice_mut(0u64, 4096u64),
+            mut path_len,
+            mut entry_size,
+            mut is_dir_u8,
+            mut is_sym_u8,
+            mut link_buf.items.slice_mut(0u64, 4096u64),
+            mut link_len,
+        )
+        if rc == LA_EOF { break }
+        if rc != LA_OK {
+            fail ArchiveError.ReadFailed { detail: read_last_error(handle) }
+        }
+
+        let clamped_p: u64 = if path_len > 4096u64 { 4096u64 } else { path_len }
+        let raw_path: str = std.text.from_utf8_slice(path_buf.view_of()[0u64..clamped_p]) catch {
+            std.Malformed { .. } => fail ArchiveError.InvalidUtf8
+        }
+        let safe_rel: str = validate_entry_path(raw_path) catch {
+            se => fail ArchiveError.Safety { reason: se }
+        }
+        let full_dest: str = std.path.join(dest_dir, safe_rel)
+
+        if is_sym_u8 != 0u8 {
+            let clamped_l: u64 = if link_len > 4096u64 { 4096u64 } else { link_len }
+            let target: str = std.text.from_utf8_slice(link_buf.view_of()[0u64..clamped_l]) catch {
+                std.Malformed { .. } => fail ArchiveError.InvalidUtf8
+            }
+            validate_symlink_target(safe_rel, target) catch {
+                se => fail ArchiveError.Safety { reason: se }
+            }
+            symlinks_skipped += 1u64
+            let _ = LibArchive.skip_data(handle)
+        } else if is_dir_u8 != 0u8 {
+            ensure_dirs(full_dest)?
+            dirs_created += 1u64
+        } else {
+            let parent_rel: str = rel_parent(safe_rel)
+            if !parent_rel.is_empty() {
+                ensure_dirs(std.path.join(dest_dir, parent_rel))?
+            }
+            let target_opt: Option<str> = resolve_destination(full_dest, policy)?
+            let .Some(final_path) = target_opt else {
+                files_skipped += 1u64
+                let _ = LibArchive.skip_data(handle)
+                continue
+            }
+            let af: std.sys.AtomicFile = std.sys.AtomicFile.create(final_path, 0o644u32) catch {
+                e => fail ArchiveError.Io { message: "$e" }
+            }
+            let safe_rel_bytes: Vec<u8> = std.bytes.of_str(safe_rel)
+            let entry_written: u64 = 0u64
+            let abort_err: Option<ArchiveError> = loop () {
+                if is_cancelled(cancel, cancel_handle) {
+                    break .Some(ArchiveError.Cancelled)
+                }
+                let got: u64 = 0u64
+                let crc: i32 = LibArchive.read_data_chunk(
+                    handle,
+                    mut chunk_buf.items.slice_mut(0u64, eff_chunk),
+                    mut got,
+                )
+                if crc < 0 {
+                    break .Some(ArchiveError.ReadFailed { detail: read_last_error(handle) })
+                }
+                if got > 0u64 {
+                    let write_err: Option<ArchiveError> = try {
+                        af.write_all(chunk_buf.view_of()[0u64..got])?
+                        .None
+                    } catch {
+                        e => .Some(ArchiveError.Io { message: "$e" })
+                    }
+                    if write_err is .Some(we) {
+                        break .Some(we)
+                    }
+                    entry_written += got
+                    total_bytes += got
+                    chunks_read += 1u64
+                    if progress_handle != 0u64 {
+                        LibArchive.progress_update(
+                            progress_handle,
+                            safe_rel_bytes.view_of(),
+                            entry_written,
+                            entry_size,
+                            total_bytes,
+                            chunks_read,
+                        )
+                    }
+                    let keep_going: bool = on_progress(StreamProgress {
+                        current_path: safe_rel.clone(),
+                        entry_bytes: entry_written,
+                        entry_total: entry_size,
+                        total_bytes: total_bytes,
+                        chunks_read: chunks_read,
+                    })
+                    if !keep_going {
+                        cancel.cancelled = true
+                        break .Some(ArchiveError.Cancelled)
+                    }
+                }
+                if crc == LA_EOF { break .None }
+            }
+            match abort_err {
+                .Some(ae) => {
+                    std.sys.AtomicFile.abort(move af)
+                    fail ae
+                }
+                .None => {
+                    std.sys.AtomicFile.commit(move af) catch {
+                        e => fail ArchiveError.Io { message: "$e" }
+                    }
+                    files_extracted += 1u64
+                }
+            }
+        }
+    }
+
+    ExtractSummary {
+        files_extracted,
+        dirs_created,
+        symlinks_skipped,
+        files_skipped,
+        total_bytes,
+        chunks_read,
+    }
+}
+
+/// Stream-create an archive (`ZIP64`, `TAR`, `TAR.GZ`, `TAR.ZST`, `TAR.XZ`, `TAR.LZ4`)
+/// reading each source file in fixed 256 KiB chunks so memory usage stays flat.
+pub fn create_archive_from_files(
+    out_path: str,
+    format: ArchiveFormat,
+    items: [CreateItem],
+    cancel_handle: u64,
+    progress_handle: u64,
+) -> u64 needs { LibArchive, std.sys.Fs } fails { ArchiveError } {
+    let obytes: Vec<u8> = std.bytes.of_str(out_path)
+    let handle: u64 = LibArchive.open_write(obytes.view_of(), format.code())
+    if handle == 0u64 {
+        fail ArchiveError.OpenFailed { path: out_path.clone() }
+    }
+
+    let total_bytes: u64 = 0u64
+    let chunks: u64 = 0u64
+
+    let err_opt: Option<ArchiveError> = loop (idx: u64 = 0u64) {
+        if idx >= items.len() { break .None }
+        if cancel_handle != 0u64 && LibArchive.cancel_is_set(cancel_handle) != 0 {
+            break .Some(ArchiveError.Cancelled)
+        }
+        let item = items[idx]
+        let safe_rel: str = validate_entry_path(item.rel_path) catch {
+            se => break .Some(ArchiveError.Safety { reason: se })
+        }
+        let rel_bytes: Vec<u8> = std.bytes.of_str(safe_rel)
+
+        if item.is_dir {
+            let rc: i32 = LibArchive.write_begin_entry(handle, rel_bytes.view_of(), 0u64, 1u8)
+            if rc != LA_OK {
+                break .Some(ArchiveError.WriteFailed { detail: "write_begin_entry dir failed" })
+            }
+            let _ = LibArchive.write_end_entry(handle)
+            continue(idx + 1u64)
+        }
+
+        let st_res = try { std.sys.Fs.lstat(item.abs_path)? }
+        let file_size: u64 = match st_res {
+            .Ok(st) => st.len
+            .Err(e) => break .Some(ArchiveError.Io { message: "$e" })
+        }
+
+        let rc: i32 = LibArchive.write_begin_entry(handle, rel_bytes.view_of(), file_size, 0u8)
+        if rc != LA_OK {
+            break .Some(ArchiveError.WriteFailed { detail: "write_begin_entry file failed" })
+        }
+
+        let fd_res = try { std.sys.Fs.open(item.abs_path, .Read)? }
+        let fd: std.os.Fd = match fd_res {
+            .Ok(f) => f
+            .Err(e) => {
+                let _ = LibArchive.write_end_entry(handle)
+                break .Some(ArchiveError.Io { message: "$e" })
+            }
+        }
+
+        let file_err: Option<ArchiveError> = loop (off: u64 = 0u64) {
+            if off >= file_size { break .None }
+            if cancel_handle != 0u64 && LibArchive.cancel_is_set(cancel_handle) != 0 {
+                break .Some(ArchiveError.Cancelled)
+            }
+            let rem: u64 = file_size - off
+            let take: u64 = if rem < STREAM_CHUNK_BYTES { rem } else { STREAM_CHUNK_BYTES }
+            let chunk_res = try { std.sys.Fs.read_exact_at(fd, off, take)? }
+            let chunk: Vec<u8> = match chunk_res {
+                .Ok(c) => c
+                .Err(e) => break .Some(ArchiveError.Io { message: "$e" })
+            }
+            let wrc: i32 = LibArchive.write_data_chunk(handle, chunk.view_of())
+            if wrc != LA_OK {
+                break .Some(ArchiveError.WriteFailed { detail: "write_data_chunk failed" })
+            }
+            total_bytes += take
+            chunks += 1u64
+            if progress_handle != 0u64 {
+                LibArchive.progress_update(
+                    progress_handle,
+                    rel_bytes.view_of(),
+                    off + take,
+                    file_size,
+                    total_bytes,
+                    chunks,
+                )
+            }
+            continue(off + take)
+        }
+        std.sys.Fs.close_quiet(move fd)
+        let _ = LibArchive.write_end_entry(handle)
+        if file_err is .Some(fe) { break .Some(fe) }
+        continue(idx + 1u64)
+    }
+
+    let close_rc: i32 = LibArchive.close_write(handle)
+    if err_opt is .Some(ae) { fail ae }
+    if close_rc != LA_OK {
+        fail ArchiveError.WriteFailed { detail: "close_write failed" }
+    }
+    total_bytes
+}

@@ -1,0 +1,46 @@
+Package {
+    name: "crimson_core"
+    version: "0.1.0"
+    ffi: Ffi {
+        symbols: [
+            "crimson_cancel_create"
+            "crimson_cancel_set"
+            "crimson_cancel_is_set"
+            "crimson_cancel_destroy"
+            "crimson_progress_create"
+            "crimson_progress_update"
+            "crimson_progress_read"
+            "crimson_progress_destroy"
+            "crimson_la_open_read"
+            "crimson_la_next_entry"
+            "crimson_la_format_name"
+            "crimson_la_read_data_chunk"
+            "crimson_la_skip_data"
+            "crimson_la_close_read"
+            "crimson_la_last_error"
+            "crimson_la_version_into"
+            "crimson_la_open_write"
+            "crimson_la_write_begin_entry"
+            "crimson_la_write_data_chunk"
+            "crimson_la_write_end_entry"
+            "crimson_la_close_write"
+            "crimson_la_decompress_raw_to_file"
+            "crimson_classify_path"
+            "crimson_stream_list_count"
+            "crimson_stream_inspect"
+            "crimson_stream_list_json"
+            "crimson_stream_test_archive"
+            "crimson_stream_extract_all"
+            "crimson_stream_extract_with_handles"
+            "crimson_stream_create_archive"
+        ]
+        common: Link {
+            c_sources: ["c_src/crimson_archive.c"]
+            include_dirs: ["c_src"]
+            c_flags: ["-O2", "-Wall", "-Wextra"]
+        }
+        linux: Link {
+            libs: ["archive", "pthread"]
+        }
+    }
+}
