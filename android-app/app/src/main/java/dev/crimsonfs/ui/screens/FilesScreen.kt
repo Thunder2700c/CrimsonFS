@@ -199,13 +199,13 @@ fun FilesScreen(
         }
     }
 
-    val toggleSelect = remember {
+    val toggleSelect: (String) -> Unit = remember {
         { path: String ->
             selectedPaths = if (path in selectedPaths) selectedPaths - path else selectedPaths + path
         }
     }
 
-    val openItem = remember(onNavigate, onOpenArchive, onEditTextFile, onMessage, context) {
+    val openItem: (FileUiItem) -> Unit = remember(onNavigate, onOpenArchive, onEditTextFile, onMessage, context, scope) {
         { item: FileUiItem ->
             when {
                 item.isDirectory -> onNavigate(item.path)
@@ -221,11 +221,22 @@ fun FilesScreen(
                 }
                 FileOps.isEditableText(item.name) -> onEditTextFile(File(item.path))
                 else -> {
-                    ExternalHandoff.openWith(context, File(item.path)).onFailure {
-                        onMessage(it.message ?: "No app available to open this file.")
+                    val file = File(item.path)
+                    scope.launch {
+                        val isText = withContext(Dispatchers.IO) {
+                            file.length() <= 2L * 1024L * 1024L && FileOps.isLikelyTextFile(file)
+                        }
+                        if (isText) {
+                            onEditTextFile(file)
+                        } else {
+                            ExternalHandoff.openWith(context, file).onFailure {
+                                onMessage(it.message ?: "No app available to open this file.")
+                            }
+                        }
                     }
                 }
             }
+            Unit
         }
     }
 
@@ -433,7 +444,7 @@ fun FilesScreen(
                 ) {
                     items(
                         items = bentoRows,
-                        key = { it.first().path },
+                        key = { "${it.first().path}|${it.getOrNull(1)?.path ?: ""}" },
                         contentType = { if (it.size == 1) 100 else 101 },
                     ) { rowItems ->
                         if (rowItems.size == 1) {
@@ -485,17 +496,16 @@ fun FilesScreen(
                         contentType = { it.contentType },
                     ) { item ->
                         val sel = item.path in selectedPaths
-                        val rowClick = remember(item, inSelectionMode) {
-                            { if (inSelectionMode) toggleSelect(item.path) else openItem(item) }
-                        }
-                        val rowLongClick = remember(item, inSelectionMode) {
+                        val rowClick: () -> Unit = remember(item, inSelectionMode) {
                             {
-                                if (inSelectionMode) activeSheetItem = item
-                                else activeSheetItem = item
+                                if (inSelectionMode) toggleSelect(item.path) else openItem(item)
                             }
                         }
-                        val badgeClick = remember(item.path) { { toggleSelect(item.path) } }
-                        val moreClick = remember(item) { { activeSheetItem = item } }
+                        val rowLongClick: () -> Unit = remember(item.path) {
+                            { toggleSelect(item.path) }
+                        }
+                        val badgeClick: () -> Unit = remember(item.path) { { toggleSelect(item.path) } }
+                        val moreClick: () -> Unit = remember(item) { { activeSheetItem = item } }
                         FileRow(
                             item = item,
                             selected = sel,
@@ -639,9 +649,11 @@ fun FilesScreen(
                         text = { Text("Create archive") },
                         onClick = {
                             fabExpanded = false
-                            val pool = if (selectedItems.isNotEmpty()) selectedItems else filtered.take(1)
-                            if (pool.isEmpty()) onMessage("Add or select files first.")
-                            else activeDialog = FilesDialog.Compress(pool)
+                            if (selectedItems.isNotEmpty()) {
+                                activeDialog = FilesDialog.Compress(selectedItems)
+                            } else {
+                                onMessage("Select one or more items (tap icon badge or long-press), then tap Zip.")
+                            }
                         },
                     )
                 }
@@ -720,6 +732,10 @@ fun FilesScreen(
                     activeDialog = FilesDialog.Compress(listOf(item))
                 }
                 if (!item.isDirectory) {
+                    SheetActionRow(Icons.Outlined.Code, "Open / edit as text") {
+                        activeSheetItem = null
+                        onEditTextFile(File(item.path))
+                    }
                     SheetActionRow(Icons.Outlined.Share, "Share") {
                         activeSheetItem = null
                         ShareHelper.shareFiles(context, listOf(File(item.path))).onFailure {
@@ -818,9 +834,10 @@ fun FilesScreen(
         }
         is FilesDialog.Compress -> {
             val defaultBase = if (dlg.items.size == 1) FileOps.splitStemAndExt(dlg.items.first().name).stem else "archive"
-            var archiveBase by remember { mutableStateOf(defaultBase) }
-            var selectedFmt by remember { mutableStateOf(OutputFormat.ZIP) }
-            val choices = remember { listOf(OutputFormat.ZIP, OutputFormat.TAR, OutputFormat.TAR_GZ, OutputFormat.TAR_ZST) }
+            var archiveBase by remember(dlg.items) { mutableStateOf(defaultBase) }
+            var selectedFmt by remember(dlg.items) { mutableStateOf(OutputFormat.ZIP) }
+            // Matches codecs compiled into Android arm64-v8a libarchive.so (zlib + lzma/xz).
+            val choices = remember { listOf(OutputFormat.ZIP, OutputFormat.TAR, OutputFormat.TAR_GZ, OutputFormat.TAR_XZ) }
             AlertDialog(
                 onDismissRequest = { activeDialog = null },
                 containerColor = palette.surface,
@@ -970,23 +987,26 @@ fun FilesScreen(
                 }
             },
             confirmButton = {
-                Row {
-                    TextButton(onClick = { TransferManager.resolveConflict(ConflictPolicy.SKIP, applyAll) }) {
-                        Text("Skip", color = palette.muted)
+                Column(horizontalAlignment = Alignment.End) {
+                    Row {
+                        TextButton(onClick = { TransferManager.resolveConflict(ConflictPolicy.SKIP, applyAll) }) {
+                            Text("Skip", color = palette.muted)
+                        }
+                        TextButton(onClick = { TransferManager.resolveConflict(ConflictPolicy.RENAME, applyAll) }) {
+                            Text("Rename", color = palette.text)
+                        }
                     }
-                    TextButton(onClick = { TransferManager.resolveConflict(ConflictPolicy.RENAME, applyAll) }) {
-                        Text("Rename", color = palette.text)
-                    }
-                    TextButton(onClick = { TransferManager.resolveConflict(ConflictPolicy.OVERWRITE, applyAll) }) {
-                        Text("Overwrite", color = palette.accent, fontWeight = FontWeight.Bold)
+                    Row {
+                        TextButton(onClick = { TransferManager.resolveConflict(ConflictPolicy.ABORT, false) }) {
+                            Text("Abort", color = palette.danger)
+                        }
+                        TextButton(onClick = { TransferManager.resolveConflict(ConflictPolicy.OVERWRITE, applyAll) }) {
+                            Text("Overwrite", color = palette.accent, fontWeight = FontWeight.Bold)
+                        }
                     }
                 }
             },
-            dismissButton = {
-                TextButton(onClick = { TransferManager.resolveConflict(ConflictPolicy.ABORT, false) }) {
-                    Text("Abort", color = palette.danger)
-                }
-            },
+            dismissButton = {},
         )
     }
 }

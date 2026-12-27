@@ -129,15 +129,18 @@ fun TransfersScreen() {
                 }
             },
             confirmButton = {
-                Row {
-                    TextButton(onClick = { TransferManager.resolveConflict(ConflictPolicy.SKIP, applyAll) }) { Text("Skip", color = palette.muted) }
-                    TextButton(onClick = { TransferManager.resolveConflict(ConflictPolicy.RENAME, applyAll) }) { Text("Rename", color = palette.text) }
-                    TextButton(onClick = { TransferManager.resolveConflict(ConflictPolicy.OVERWRITE, applyAll) }) { Text("Overwrite", color = palette.accent, fontWeight = FontWeight.Bold) }
+                Column(horizontalAlignment = Alignment.End) {
+                    Row {
+                        TextButton(onClick = { TransferManager.resolveConflict(ConflictPolicy.SKIP, applyAll) }) { Text("Skip", color = palette.muted) }
+                        TextButton(onClick = { TransferManager.resolveConflict(ConflictPolicy.RENAME, applyAll) }) { Text("Rename", color = palette.text) }
+                    }
+                    Row {
+                        TextButton(onClick = { TransferManager.resolveConflict(ConflictPolicy.ABORT, false) }) { Text("Abort", color = palette.danger) }
+                        TextButton(onClick = { TransferManager.resolveConflict(ConflictPolicy.OVERWRITE, applyAll) }) { Text("Overwrite", color = palette.accent, fontWeight = FontWeight.Bold) }
+                    }
                 }
             },
-            dismissButton = {
-                TextButton(onClick = { TransferManager.resolveConflict(ConflictPolicy.ABORT, false) }) { Text("Abort", color = palette.danger) }
-            },
+            dismissButton = {},
         )
     }
 }

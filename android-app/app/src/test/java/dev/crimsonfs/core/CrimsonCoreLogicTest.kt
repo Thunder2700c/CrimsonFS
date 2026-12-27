@@ -95,4 +95,14 @@ class CrimsonCoreLogicTest {
         assertNull(MinecraftImporter.buildIntentSpec("normal.zip", FileKind.ZIP_ARCHIVE))
         assertNull(MinecraftImporter.buildIntentSpec("song.mp3", FileKind.REGULAR_FILE))
     }
+
+    @Test
+    fun `isLikelyTextBytes detects arbitrary text files and rejects binary`() {
+        val customConfig = "host=127.0.0.1\nport=19132\n# comment\n".encodeToByteArray()
+        assertTrue(FileOps.isLikelyTextBytes(customConfig))
+        assertTrue(FileOps.isLikelyTextBytes(ByteArray(0)))
+
+        val mp3Header = byteArrayOf(0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00)
+        assertFalse(FileOps.isLikelyTextBytes(mp3Header))
+    }
 }

@@ -100,6 +100,40 @@ object FileOps {
         }
     }
 
+    /**
+     * Content-based UTF-8 / binary sniffer (similar to `git` / `file`).
+     * Works for ANY extension (or extensionless files like `Makefile`, `.env`, `LICENSE`, `*.xyz`).
+     * Rejects empty NUL-containing binary payloads and excessive control bytes.
+     */
+    fun isLikelyTextBytes(sample: ByteArray, length: Int = sample.size): Boolean {
+        val len = length.coerceIn(0, sample.size)
+        if (len == 0) return true
+        var controlCount = 0
+        for (i in 0 until len) {
+            val b = sample[i].toInt() and 0xFF
+            if (b == 0) return false
+            if (b < 0x20 && b != 0x09 && b != 0x0A && b != 0x0D && b != 0x0C) {
+                controlCount++
+            }
+        }
+        return (controlCount * 20) <= len
+    }
+
+    /**
+     * Inspect up to the first 8 KiB on disk (call strictly off the main thread).
+     */
+    fun isLikelyTextFile(file: File, maxSampleBytes: Int = 8192): Boolean {
+        if (!file.isFile || !file.canRead()) return false
+        if (file.length() == 0L) return true
+        return runCatching {
+            file.inputStream().use { inp ->
+                val buf = ByteArray(minOf(maxSampleBytes.toLong(), file.length()).toInt())
+                val n = inp.read(buf)
+                if (n <= 0) true else isLikelyTextBytes(buf, n)
+            }
+        }.getOrDefault(false)
+    }
+
     fun isEditableText(name: String): Boolean {
         val ext = splitStemAndExt(name).ext.lowercase(Locale.ROOT).removePrefix(".")
         return ext in setOf(
