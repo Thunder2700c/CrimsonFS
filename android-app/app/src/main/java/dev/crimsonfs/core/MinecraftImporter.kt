@@ -12,6 +12,13 @@ sealed class MinecraftImportResult {
     data class Error(val message: String) : MinecraftImportResult()
 }
 
+data class MinecraftIntentSpec(
+    val action: String,
+    val targetPackage: String,
+    val mimeType: String,
+    val flags: Int,
+)
+
 /**
  * Direct Minecraft Bedrock importer strictly gated to explicit `.mcpack`, `.mcaddon`,
  * `.mcworld`, and `.mctemplate` files (NEVER `.zip`, NEVER `addon.mcpack.zip`).
@@ -21,6 +28,21 @@ sealed class MinecraftImportResult {
  */
 object MinecraftImporter {
     const val MINECRAFT_PACKAGE = "com.mojang.minecraftpe"
+    const val MINECRAFT_MIME = "application/octet-stream"
+
+    /**
+     * Pure, JVM-testable intent specification builder enforcing strict `.zip` exclusion.
+     */
+    fun buildIntentSpec(fileName: String, kind: FileKind): MinecraftIntentSpec? {
+        if (!kind.isMinecraftDirect) return null
+        if (fileName.lowercase().endsWith(".zip")) return null
+        return MinecraftIntentSpec(
+            action = Intent.ACTION_VIEW,
+            targetPackage = MINECRAFT_PACKAGE,
+            mimeType = MINECRAFT_MIME,
+            flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK,
+        )
+    }
 
     fun isMinecraftInstalled(context: Context): Boolean = try {
         context.packageManager.getPackageInfo(MINECRAFT_PACKAGE, PackageManager.GET_ACTIVITIES)
@@ -31,11 +53,9 @@ object MinecraftImporter {
 
     fun importToMinecraft(context: Context, sourceFile: File): MinecraftImportResult {
         val kind = CrimsonNative.classify(sourceFile.name)
-        if (!kind.isMinecraftDirect) {
-            return MinecraftImportResult.Error(
-                "Only .mcpack, .mcaddon, .mcworld, and .mctemplate files import directly to Minecraft. ZIP files always stay archives.",
-            )
-        }
+        val spec = buildIntentSpec(sourceFile.name, kind) ?: return MinecraftImportResult.Error(
+            "Only .mcpack, .mcaddon, .mcworld, and .mctemplate files import directly to Minecraft. ZIP files always stay archives.",
+        )
         if (!isMinecraftInstalled(context)) {
             return MinecraftImportResult.Error(
                 "Minecraft Bedrock ($MINECRAFT_PACKAGE) is not installed on this device.",
@@ -58,14 +78,14 @@ object MinecraftImporter {
 
         return try {
             context.grantUriPermission(
-                MINECRAFT_PACKAGE,
+                spec.targetPackage,
                 uri,
                 Intent.FLAG_GRANT_READ_URI_PERMISSION,
             )
-            val intent = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(uri, "application/octet-stream")
-                setPackage(MINECRAFT_PACKAGE)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            val intent = Intent(spec.action).apply {
+                setDataAndType(uri, spec.mimeType)
+                setPackage(spec.targetPackage)
+                addFlags(spec.flags)
             }
             context.startActivity(intent)
             MinecraftImportResult.Launched
@@ -74,10 +94,6 @@ object MinecraftImporter {
         }
     }
 
-    /**
-     * Only stage into `cacheDir/minecraft_imports/` preserving exact filename when the source
-     * cannot be served directly by FileProvider (e.g., outside external_storage root).
-     */
     private fun stageIfNeeded(context: Context, sourceFile: File): File? {
         val authority = "${context.packageName}.fileprovider"
         return try {

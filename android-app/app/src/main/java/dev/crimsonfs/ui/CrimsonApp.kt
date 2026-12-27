@@ -174,6 +174,7 @@ fun CrimsonApp(themePrefs: ThemePrefs) {
                         } else {
                             FilesScreen(
                                 currentDir = currentDir,
+                                internalRoot = internalRoot,
                                 onNavigate = { currentDir = it },
                                 onOpenDrawer = { scope.launch { drawerState.open() } },
                                 onOpenArchive = { openArchivePath = it },

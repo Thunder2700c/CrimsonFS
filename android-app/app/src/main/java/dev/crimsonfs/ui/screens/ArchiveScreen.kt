@@ -42,7 +42,8 @@ import dev.crimsonfs.core.ArchiveEntry
 import dev.crimsonfs.core.ArchiveSummary
 import dev.crimsonfs.core.ConflictPolicy
 import dev.crimsonfs.core.CrimsonNative
-import dev.crimsonfs.service.ArchiveTransferService
+import dev.crimsonfs.core.FileOps
+import dev.crimsonfs.core.TransferManager
 import dev.crimsonfs.ui.theme.LocalCrimsonPalette
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -87,7 +88,7 @@ fun ArchiveScreen(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
         ) {
             Column(modifier = Modifier.padding(14.dp)) {
-                val info = summary?.let { "${it.entryCount} items · ${formatBytes(it.totalUncompressedBytes)} extracted" } ?: "Inspecting archive…"
+                val info = summary?.let { "${it.entryCount} items · ${FileOps.formatBytes(it.totalUncompressedBytes)} extracted" } ?: "Inspecting archive…"
                 Text(info, color = palette.text, fontWeight = FontWeight.SemiBold, fontSize = 13.5.sp)
                 if (summary?.hasEntryOver4GiB == true) {
                     Spacer(Modifier.height(4.dp))
@@ -98,7 +99,7 @@ fun ArchiveScreen(
                     Button(
                         onClick = {
                             val dest = File(archivePath).parent ?: return@Button
-                            ArchiveTransferService.enqueueExtract(context, archivePath, dest, ConflictPolicy.OVERWRITE)
+                            TransferManager.startExtract(context, archivePath, dest, ConflictPolicy.OVERWRITE)
                             onStartExtract()
                         },
                         colors = ButtonDefaults.buttonColors(containerColor = palette.accent, contentColor = palette.onAccent),
@@ -109,8 +110,8 @@ fun ArchiveScreen(
                     }
                     OutlinedButton(
                         onClick = {
-                            val dest = File(archivePath).parent + "/" + File(archivePath).nameWithoutExtension
-                            ArchiveTransferService.enqueueExtract(context, archivePath, dest, ConflictPolicy.RENAME)
+                            val dest = File(archivePath).parent + "/" + FileOps.splitStemAndExt(File(archivePath).name).stem
+                            TransferManager.startExtract(context, archivePath, dest, ConflictPolicy.RENAME)
                             onStartExtract()
                         },
                         shape = RoundedCornerShape(10.dp),
@@ -129,7 +130,11 @@ fun ArchiveScreen(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
             modifier = Modifier.fillMaxSize(),
         ) {
-            items(entries) { e ->
+            items(
+                items = entries,
+                key = { it.path },
+                contentType = { if (it.isDir) 0 else 1 },
+            ) { e ->
                 Surface(
                     color = palette.surface,
                     border = BorderStroke(0.5.dp, palette.border),
@@ -142,7 +147,7 @@ fun ArchiveScreen(
                         Column(modifier = Modifier.weight(1f)) {
                             Text(e.path, color = palette.text, fontSize = 13.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Text(
-                                if (e.isDir) "Folder" else formatBytes(e.sizeBytes),
+                                if (e.isDir) "Folder" else FileOps.formatBytes(e.sizeBytes),
                                 color = palette.muted,
                                 fontSize = 11.5.sp,
                                 fontFamily = FontFamily.Monospace,

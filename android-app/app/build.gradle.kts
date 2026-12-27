@@ -31,19 +31,23 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
+            isDebuggable = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
             )
-            // Signed in CI when keystore secrets are configured.
+            // Signed with CI release keystore when secrets exist; otherwise debug keystore
+            // so the R8-optimized non-debuggable APK stays directly installable for testing.
             val ksPath = System.getenv("CRIMSONFS_KEYSTORE")
-            if (!ksPath.isNullOrBlank()) {
-                signingConfig = signingConfigs.create("release") {
+            signingConfig = if (!ksPath.isNullOrBlank()) {
+                signingConfigs.create("release") {
                     storeFile = file(ksPath)
                     storePassword = System.getenv("CRIMSONFS_KEYSTORE_PASSWORD")
                     keyAlias = System.getenv("CRIMSONFS_KEY_ALIAS")
                     keyPassword = System.getenv("CRIMSONFS_KEY_PASSWORD")
                 }
+            } else {
+                signingConfigs.getByName("debug")
             }
         }
         debug {
@@ -93,8 +97,10 @@ dependencies {
     implementation(libs.androidx.material.icons.extended)
     implementation(libs.androidx.datastore.preferences)
     implementation(libs.androidx.documentfile)
+    implementation(libs.androidx.profileinstaller)
     implementation(libs.kotlinx.coroutines.android)
     // Optional privileged backend for /Android/data and /Android/obb (100% FOSS).
     implementation(libs.shizuku.api)
     implementation(libs.shizuku.provider)
+    testImplementation(libs.junit)
 }

@@ -147,7 +147,7 @@ jobs:
           fi
           echo "FOSS dependency audit passed."
 
-      - name: Build Android APK
+      - name: Run JVM unit tests & build R8-minified release APK
         working-directory: android-app
         env:
           CRIMSONFS_KEYSTORE: ${{ secrets.CRIMSONFS_KEYSTORE_PATH }}
@@ -156,12 +156,10 @@ jobs:
           CRIMSONFS_KEY_PASSWORD: ${{ secrets.CRIMSONFS_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          ./gradlew assembleDebug --no-daemon
-          if [[ "${{ github.ref }}" == refs/tags/v* ]] && [ -n "${CRIMSONFS_KEYSTORE:-}" ]; then
-            ./gradlew assembleRelease --no-daemon
-          fi
+          ./gradlew :app:testDebugUnitTest --no-daemon
+          ./gradlew assembleRelease --no-daemon
 
-      - name: Verify 16 KiB ELF LOAD alignment on EVERY shipped .so
+      - name: Verify 16 KiB ELF LOAD alignment on EVERY shipped .so (release APK)
         env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_SDK_ROOT }}/ndk/${{ env.NDK_VERSION }}
         run: |
@@ -169,7 +167,9 @@ jobs:
           READELF="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
           UNZIP_DIR="$RUNNER_TEMP/apk_libs"
           mkdir -p "$UNZIP_DIR"
-          unzip -o android-app/app/build/outputs/apk/debug/app-debug.apk "lib/arm64-v8a/*.so" -d "$UNZIP_DIR"
+          RELEASE_APK=$(ls android-app/app/build/outputs/apk/release/*.apk | head -n 1)
+          echo "Inspecting $RELEASE_APK"
+          unzip -o "$RELEASE_APK" "lib/arm64-v8a/*.so" -d "$UNZIP_DIR"
           python3 - "$READELF" "$UNZIP_DIR/lib/arm64-v8a" <<'PY'
           import pathlib, re, subprocess, sys
           readelf = sys.argv[1]
@@ -194,9 +194,8 @@ jobs:
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: crimsonfs-arm64-apk
+          name: crimsonfs-arm64-release-apk
           path: |
-            android-app/app/build/outputs/apk/debug/*.apk
             android-app/app/build/outputs/apk/release/*.apk
 
       - name: Attach APKs to GitHub Release on v* tags

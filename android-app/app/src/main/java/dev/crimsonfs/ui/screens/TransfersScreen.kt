@@ -2,6 +2,7 @@ package dev.crimsonfs.ui.screens
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -11,13 +12,20 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
@@ -26,14 +34,17 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import dev.crimsonfs.service.ArchiveTransferService
+import dev.crimsonfs.core.ConflictPolicy
+import dev.crimsonfs.core.FileOps
+import dev.crimsonfs.core.TransferManager
 import dev.crimsonfs.ui.theme.LocalCrimsonPalette
 
 @Composable
 fun TransfersScreen() {
     val palette = LocalCrimsonPalette.current
     val context = LocalContext.current
-    val job by ArchiveTransferService.jobState.collectAsState()
+    val job by TransferManager.jobState.collectAsState()
+    val conflict by TransferManager.conflictPrompt.collectAsState()
 
     Column(
         modifier = Modifier
@@ -54,7 +65,7 @@ fun TransfersScreen() {
                 Column(modifier = Modifier.padding(16.dp)) {
                     Text("No active transfers", color = palette.text, fontWeight = FontWeight.SemiBold, fontSize = 14.5.sp)
                     Spacer(Modifier.height(4.dp))
-                    Text("Large extractions run safely in the background with live progress and instant cancel.", color = palette.muted, fontSize = 12.5.sp)
+                    Text("Copies, moves, and large archive jobs stream safely in the background with live progress and instant cancel.", color = palette.muted, fontSize = 12.5.sp)
                 }
             }
         } else {
@@ -84,12 +95,12 @@ fun TransfersScreen() {
                         )
                         Spacer(Modifier.height(8.dp))
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            Text("${formatBytes(job.bytesDone)} / ${formatBytes(job.bytesTotal)}", color = palette.muted, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
-                            Text("${formatBytes(job.speedBytesPerSec)}/s", color = palette.text, fontSize = 12.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold)
+                            Text("${FileOps.formatBytes(job.bytesDone)} / ${FileOps.formatBytes(job.bytesTotal)}", color = palette.muted, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
+                            Text("${FileOps.formatBytes(job.speedBytesPerSec)}/s", color = palette.text, fontSize = 12.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold)
                         }
                         Spacer(Modifier.height(12.dp))
                         OutlinedButton(
-                            onClick = { ArchiveTransferService.requestCancel(context) },
+                            onClick = { TransferManager.cancelActive(context) },
                             shape = RoundedCornerShape(10.dp),
                             modifier = Modifier.fillMaxWidth(),
                         ) {
@@ -99,5 +110,34 @@ fun TransfersScreen() {
                 }
             }
         }
+    }
+
+    conflict?.let { prompt ->
+        var applyAll by remember(prompt) { mutableStateOf(false) }
+        AlertDialog(
+            onDismissRequest = { TransferManager.resolveConflict(ConflictPolicy.ABORT, false) },
+            containerColor = palette.surface,
+            title = { Text("File already exists", color = palette.text) },
+            text = {
+                Column {
+                    Text("'${prompt.sourceName}' already exists at destination.", color = palette.muted, fontSize = 13.sp)
+                    Spacer(Modifier.height(8.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.clickable { applyAll = !applyAll }) {
+                        Checkbox(checked = applyAll, onCheckedChange = { applyAll = it })
+                        Text("Apply to all conflicts", color = palette.text, fontSize = 13.sp)
+                    }
+                }
+            },
+            confirmButton = {
+                Row {
+                    TextButton(onClick = { TransferManager.resolveConflict(ConflictPolicy.SKIP, applyAll) }) { Text("Skip", color = palette.muted) }
+                    TextButton(onClick = { TransferManager.resolveConflict(ConflictPolicy.RENAME, applyAll) }) { Text("Rename", color = palette.text) }
+                    TextButton(onClick = { TransferManager.resolveConflict(ConflictPolicy.OVERWRITE, applyAll) }) { Text("Overwrite", color = palette.accent, fontWeight = FontWeight.Bold) }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { TransferManager.resolveConflict(ConflictPolicy.ABORT, false) }) { Text("Abort", color = palette.danger) }
+            },
+        )
     }
 }

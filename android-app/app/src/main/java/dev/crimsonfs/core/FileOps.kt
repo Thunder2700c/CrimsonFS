@@ -1,0 +1,162 @@
+package dev.crimsonfs.core
+
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+enum class FileCategory(val contentType: Int) {
+    FOLDER(0),
+    AUDIO(1),
+    VIDEO(2),
+    IMAGE(3),
+    ARCHIVE_ZIP(4),
+    ARCHIVE_OTHER(5),
+    MINECRAFT(6),
+    APK(7),
+    CODE_CONFIG(8),
+    GENERIC(9),
+}
+
+data class StemAndExt(val stem: String, val ext: String)
+
+/**
+ * Pure, JVM-testable filesystem & formatting helpers (never invoked on Compose UI thread).
+ */
+object FileOps {
+    /**
+     * Split filename into `(stem, finalExtWithDot)`.
+     * Preserves double extensions strictly: `addon.mcpack.zip` -> `("addon.mcpack", ".zip")`.
+     * Dotfiles like `.gitignore` return `(".gitignore", "")`.
+     */
+    fun splitStemAndExt(name: String): StemAndExt {
+        val lastDot = name.lastIndexOf('.')
+        if (lastDot <= 0 || lastDot == name.length - 1) {
+            return StemAndExt(stem = name, ext = "")
+        }
+        return StemAndExt(
+            stem = name.substring(0, lastDot),
+            ext = name.substring(lastDot),
+        )
+    }
+
+    /**
+     * Returns true if `destDirPath` equals `srcPath` or is nested inside `srcPath`.
+     * Uses normalized slash boundaries so `/Download2` is NOT treated as inside `/Download`.
+     */
+    fun isSameOrDescendant(srcPath: String, destDirPath: String): Boolean {
+        val s = normalizePosix(srcPath)
+        val d = normalizePosix(destDirPath)
+        if (s == d) return true
+        if (s == "/") return d.startsWith("/")
+        return d.startsWith("$s/")
+    }
+
+    fun normalizePosix(path: String): String {
+        val raw = path.replace('\\', '/')
+        val leadingSlash = raw.startsWith("/")
+        val parts = ArrayDeque<String>()
+        for (seg in raw.split('/')) {
+            when {
+                seg.isEmpty() || seg == "." -> {}
+                seg == ".." -> if (parts.isNotEmpty()) parts.removeLast()
+                else -> parts.addLast(seg)
+            }
+        }
+        val joined = parts.joinToString("/")
+        return if (leadingSlash) "/$joined" else joined
+    }
+
+    /**
+     * Generate an auto-numbered sibling filename that avoids collisions while keeping
+     * the final extension intact (`addon.mcpack.zip` -> `addon.mcpack (1).zip`).
+     */
+    fun autoNumberedName(desiredName: String, exists: (String) -> Boolean): String {
+        if (!exists(desiredName)) return desiredName
+        val (stem, ext) = splitStemAndExt(desiredName)
+        var n = 1
+        while (true) {
+            val candidate = "$stem ($n)$ext"
+            if (!exists(candidate)) return candidate
+            n++
+        }
+    }
+
+    fun classifyCategory(name: String, isDir: Boolean, kind: FileKind): FileCategory {
+        if (isDir) return FileCategory.FOLDER
+        if (kind == FileKind.ZIP_ARCHIVE) return FileCategory.ARCHIVE_ZIP
+        if (kind.isMinecraftDirect) return FileCategory.MINECRAFT
+        if (kind == FileKind.OTHER_ARCHIVE) return FileCategory.ARCHIVE_OTHER
+        val ext = splitStemAndExt(name).ext.lowercase(Locale.ROOT).removePrefix(".")
+        return when (ext) {
+            "mp3", "flac", "wav", "ogg", "m4a", "aac", "opus", "wma" -> FileCategory.AUDIO
+            "mp4", "mkv", "webm", "mov", "avi", "m4v", "3gp" -> FileCategory.VIDEO
+            "png", "jpg", "jpeg", "webp", "gif", "bmp", "svg", "heic", "avif" -> FileCategory.IMAGE
+            "apk", "apks", "apkm", "xapk" -> FileCategory.APK
+            "txt", "md", "json", "xml", "yml", "yaml", "toml", "ini", "cfg", "conf",
+            "properties", "lua", "kt", "java", "c", "h", "cpp", "py", "js", "ts", "sh", "blood", "log",
+            -> FileCategory.CODE_CONFIG
+            else -> FileCategory.GENERIC
+        }
+    }
+
+    fun isEditableText(name: String): Boolean {
+        val ext = splitStemAndExt(name).ext.lowercase(Locale.ROOT).removePrefix(".")
+        return ext in setOf(
+            "txt", "md", "json", "xml", "yml", "yaml", "toml", "ini", "cfg", "conf",
+            "properties", "lua", "kt", "java", "c", "h", "py", "js", "sh", "blood", "log",
+        )
+    }
+
+    fun formatBytes(bytes: Long): String = when {
+        bytes < 0L -> "0 B"
+        bytes >= 1_073_741_824L -> String.format(Locale.US, "%.1f GB", bytes / 1_073_741_824.0)
+        bytes >= 1_048_576L -> String.format(Locale.US, "%.1f MB", bytes / 1_048_576.0)
+        bytes >= 1024L -> String.format(Locale.US, "%.0f KB", bytes / 1024.0)
+        else -> "$bytes B"
+    }
+
+    private val dateFmtThreadLocal = ThreadLocal.withInitial {
+        SimpleDateFormat("MMM d", Locale.US)
+    }
+
+    fun formatShortDate(epochMs: Long): String {
+        if (epochMs <= 0L) return ""
+        return dateFmtThreadLocal.get()!!.format(Date(epochMs))
+    }
+
+    /**
+     * Format clean human-readable breadcrumb segments, collapsing `/storage/emulated/0`
+     * into `Internal Storage`.
+     */
+    fun buildBreadcrumbs(currentDir: String, internalRoot: String): List<Pair<String, String>> {
+        val normCur = normalizePosix(currentDir)
+        val normRoot = normalizePosix(internalRoot)
+        if (normCur == normRoot) {
+            return listOf("Internal Storage" to normRoot)
+        }
+        if (normCur.startsWith("$normRoot/")) {
+            val rel = normCur.removePrefix("$normRoot/")
+            val crumbs = mutableListOf("Internal Storage" to normRoot)
+            var acc = normRoot
+            for (seg in rel.split('/').filter { it.isNotEmpty() }) {
+                acc = "$acc/$seg"
+                crumbs += seg to acc
+            }
+            return crumbs
+        }
+        val crumbs = mutableListOf<Pair<String, String>>()
+        var acc = ""
+        for (seg in normCur.split('/').filter { it.isNotEmpty() }) {
+            acc = "$acc/$seg"
+            crumbs += seg to acc
+        }
+        return if (crumbs.isEmpty()) listOf("/" to "/") else crumbs
+    }
+
+    fun isArchiveBrowseable(kind: FileKind): Boolean =
+        kind == FileKind.ZIP_ARCHIVE || kind == FileKind.OTHER_ARCHIVE || kind.isMinecraftDirect
+
+    fun uniqueSiblingFile(parent: File, desiredName: String): File =
+        File(parent, autoNumberedName(desiredName) { File(parent, it).exists() })
+}

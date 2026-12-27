@@ -1,4 +1,24 @@
-# CrimsonFS R8/ProGuard rules
+# CrimsonFS R8/ProGuard rules (non-debuggable release APK)
+
+# Blood + libarchive JNI bridge
 -keep class dev.crimsonfs.core.CrimsonNative { *; }
+-keepclasseswithmembernames class * {
+    native <methods>;
+}
+
+# Shizuku API & future UserService AIDL stubs/interfaces
 -keep class rikka.shizuku.** { *; }
+-keep class dev.crimsonfs.storage.*Shizuku* { *; }
+-keep interface dev.crimsonfs.storage.** { *; }
 -dontwarn rikka.shizuku.**
+
+# DataStore preferences & protobuf-lite runtime
+-keepclassmembers class * extends androidx.datastore.preferences.protobuf.GeneratedMessageLite {
+    <fields>;
+}
+-keep class androidx.datastore.** { *; }
+
+# Kotlin coroutines service loader / exception handler
+-keepnames class kotlinx.coroutines.internal.MainDispatcherFactory {}
+-keepnames class kotlinx.coroutines.CoroutineExceptionHandler {}
+-dontwarn kotlinx.coroutines.**
