@@ -1,6 +1,7 @@
 # Blood build outputs
 crimson-core/build/
 crimson-core/testdata/
+crimson-core/vendor/
 .blood/
 
 # Python caches

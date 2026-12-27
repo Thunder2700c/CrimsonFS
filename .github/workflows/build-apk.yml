@@ -42,10 +42,10 @@ jobs:
       - name: Run blood test, check, lint, and host cdylib build
         working-directory: crimson-core
         run: |
+          mkdir -p include build vendor/include vendor/lib
           blood test
           blood check
           blood lint
-          mkdir -p include build
           blood build crimson_core --emit cdylib --emit-header include/crimson_core.h -o build/libcrimson_core.so
           readelf -l build/libcrimson_core.so | grep -A 1 "LOAD"
 
@@ -99,6 +99,7 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release
             -DCMAKE_INSTALL_PREFIX="$DEPS_ROOT/prefix"
             -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-z,max-page-size=16384"
+            -DCMAKE_PLATFORM_NO_VERSIONED_SONAME=ON
           )
 
           curl -fsSL "https://github.com/libarchive/libarchive/releases/download/v${LIBARCHIVE_VERSION}/libarchive-${LIBARCHIVE_VERSION}.tar.gz" | tar -xz -C "$DEPS_ROOT/src"
@@ -112,7 +113,11 @@ jobs:
             -DENABLE_ZLIB=ON -DENABLE_LZMA=ON -DENABLE_ZSTD=OFF -DENABLE_LZ4=OFF
           cmake --build "$DEPS_ROOT/build-libarchive" --parallel
           cmake --install "$DEPS_ROOT/build-libarchive"
-          cp "$DEPS_ROOT/prefix/lib/libarchive.so" "$OUT_JNILIBS/libarchive.so"
+          cp -L "$DEPS_ROOT/prefix/lib/libarchive.so" "$OUT_JNILIBS/libarchive.so"
+          mkdir -p crimson-core/vendor/include crimson-core/vendor/lib
+          cp "$DEPS_ROOT/prefix/include/archive.h" "$DEPS_ROOT/prefix/include/archive_entry.h" crimson-core/vendor/include/
+          cp -L "$DEPS_ROOT/prefix/lib/libarchive.so" crimson-core/vendor/lib/libarchive.so
+          "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -d "$OUT_JNILIBS/libarchive.so" | grep -E "SONAME|NEEDED"
 
       - name: Cross-compile Blood crimson-core for android-arm64
         env:
