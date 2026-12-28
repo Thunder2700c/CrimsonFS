@@ -50,6 +50,7 @@ import kotlinx.coroutines.withContext
 fun TrashScreen(
     internalRoot: String,
     onBack: () -> Unit,
+    onOpenSettings: () -> Unit,
     onMessage: (String) -> Unit,
 ) {
     val palette = LocalCrimsonPalette.current
@@ -94,10 +95,17 @@ fun TrashScreen(
         ) {
             Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text("Move deletes to Recycle Bin", color = palette.text, fontWeight = FontWeight.SemiBold, fontSize = 13.5.sp)
+                    Text(
+                        if (enabled) "Recycle Bin is ON" else "Recycle Bin is OFF",
+                        color = palette.text,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 13.5.sp,
+                    )
                     Text("Stores deleted items inside .crimsonfs_trash for one-tap restore.", color = palette.muted, fontSize = 11.5.sp)
                 }
-                Switch(checked = enabled, onCheckedChange = { want -> scope.launch { TrashManager.setEnabled(context, want) } })
+                OutlinedButton(onClick = onOpenSettings) {
+                    Text("Settings", color = palette.accent, fontSize = 12.sp)
+                }
             }
         }
 

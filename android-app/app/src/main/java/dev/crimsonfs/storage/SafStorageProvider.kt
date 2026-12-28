@@ -26,6 +26,11 @@ class SafStorageProvider(private val context: Context) : StorageProvider {
         context.contentResolver.takePersistableUriPermission(treeUri, flags)
     }
 
+    fun revokeTreePermission(treeUri: Uri) {
+        val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        runCatching { context.contentResolver.releasePersistableUriPermission(treeUri, flags) }
+    }
+
     private fun resolveDoc(uriString: String): DocumentFile? {
         val uri = Uri.parse(uriString)
         return DocumentFile.fromTreeUri(context, uri)

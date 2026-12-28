@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import dev.crimsonfs.R
+import dev.crimsonfs.core.AppSettingsStore
 import dev.crimsonfs.core.ConflictPolicy
 import dev.crimsonfs.core.CrimsonNative
 import dev.crimsonfs.core.DirectoryLoader
@@ -26,6 +27,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.File
@@ -339,7 +341,10 @@ class ArchiveTransferService : Service() {
                 }
             }
 
-            var stickyPolicy: ConflictPolicy? = null
+            var stickyPolicy: ConflictPolicy? = AppSettingsStore.flow(this@ArchiveTransferService)
+                .first()
+                .defaultConflictPolicy
+                .toTransferPolicyOrNull()
             var bytesDone = 0L
             var completed = 0
             val startNs = System.nanoTime()

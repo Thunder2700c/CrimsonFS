@@ -58,10 +58,13 @@ import dev.crimsonfs.addons.storage.StorageAnalyzerScreen
 import dev.crimsonfs.addons.trash.TrashScreen
 import dev.crimsonfs.addons.vault.SnapshotVaultScreen
 import dev.crimsonfs.addons.wifi.WifiServerScreen
+import dev.crimsonfs.core.AppSettings
+import dev.crimsonfs.core.AppSettingsStore
 import dev.crimsonfs.core.BrowserPrefs
 import dev.crimsonfs.core.BrowserPrefsStore
 import dev.crimsonfs.ui.screens.ArchiveScreen
 import dev.crimsonfs.ui.screens.FilesScreen
+import dev.crimsonfs.ui.screens.SettingsScreen
 import dev.crimsonfs.ui.screens.TextEditorDialog
 import dev.crimsonfs.ui.screens.ThemesScreen
 import dev.crimsonfs.ui.screens.TransfersScreen
@@ -104,6 +107,7 @@ fun CrimsonApp(themePrefs: ThemePrefs) {
 
     val internalRoot = remember { Environment.getExternalStorageDirectory().absolutePath }
     val browserPrefs by BrowserPrefsStore.flow(context).collectAsState(initial = BrowserPrefs())
+    val appSettings by AppSettingsStore.flow(context).collectAsState(initial = AppSettings())
     val securityPrefs by SecurityLockStore.flow(context).collectAsState(initial = SecurityLockPrefs())
     val scrollMemory = remember { mutableMapOf<String, Pair<Int, Int>>() }
     var unlockedFolders by remember { mutableStateOf<Set<String>>(emptySet()) }
@@ -112,6 +116,7 @@ fun CrimsonApp(themePrefs: ThemePrefs) {
     var currentDir by remember { mutableStateOf(internalRoot) }
     var openArchivePath by remember { mutableStateOf<String?>(null) }
     var activeTool by remember { mutableStateOf<ActiveTool?>(null) }
+    var showSettings by remember { mutableStateOf(false) }
     var editingFile by remember { mutableStateOf<File?>(null) }
     var lastBackPressMs by remember { mutableLongStateOf(0L) }
 
@@ -205,6 +210,7 @@ fun CrimsonApp(themePrefs: ThemePrefs) {
                         NavigationBarItem(
                             selected = selected,
                             onClick = {
+                                showSettings = false
                                 activeTool = null
                                 if (tab != AppTab.FILES) openArchivePath = null
                                 currentTab = tab
@@ -229,8 +235,23 @@ fun CrimsonApp(themePrefs: ThemePrefs) {
                     .padding(innerPadding),
             ) {
                 val tool = activeTool
-                if (tool != null) {
+                if (showSettings && tool == null) {
+                    SettingsScreen(
+                        internalRoot = internalRoot,
+                        themePrefs = themePrefs,
+                        browserPrefs = browserPrefs,
+                        appSettings = appSettings,
+                        onBack = { showSettings = false },
+                        onOpenThemes = { showSettings = false; currentTab = AppTab.THEMES },
+                        onOpenTrash = { activeTool = ActiveTool.Trash },
+                        onOpenLockedFolders = { activeTool = ActiveTool.SecurityLock },
+                        onOpenLicenses = { activeTool = ActiveTool.Licenses },
+                        onOpenToolbox = { showSettings = false; currentTab = AppTab.TOOLS },
+                        onMessage = { msg -> scope.launch { snackbar.showSnackbar(msg) } },
+                    )
+                } else if (tool != null) {
                     val closeTool: () -> Unit = { activeTool = null }
+                    val openSettingsFromTool: () -> Unit = { activeTool = null; showSettings = true }
                     val showMsg: (String) -> Unit = { msg -> scope.launch { snackbar.showSnackbar(msg) }; Unit }
                     when (tool) {
                         is ActiveTool.PackStudio -> PackStudioScreen(tool.path, closeTool, showMsg)
@@ -243,8 +264,8 @@ fun CrimsonApp(themePrefs: ThemePrefs) {
                         is ActiveTool.Vault -> SnapshotVaultScreen(internalRoot, tool.pinPath, closeTool, showMsg)
                         ActiveTool.StorageAnalyzer -> StorageAnalyzerScreen(currentDir, closeTool)
                         ActiveTool.DuplicateFinder -> DuplicateFinderScreen(currentDir, closeTool, showMsg)
-                        ActiveTool.Trash -> TrashScreen(internalRoot, closeTool, showMsg)
-                        ActiveTool.SecurityLock -> SecurityLockScreen(internalRoot, closeTool, showMsg)
+                        ActiveTool.Trash -> TrashScreen(internalRoot, closeTool, openSettingsFromTool, showMsg)
+                        ActiveTool.SecurityLock -> SecurityLockScreen(internalRoot, closeTool, openSettingsFromTool, showMsg)
                         ActiveTool.WifiServer -> WifiServerScreen(internalRoot, closeTool)
                         ActiveTool.Licenses -> AboutLicensesScreen(closeTool)
                     }
@@ -266,6 +287,7 @@ fun CrimsonApp(themePrefs: ThemePrefs) {
                         } else if (arch != null) {
                             ArchiveScreen(
                                 archivePath = arch,
+                                defaultExtractConflict = appSettings.defaultConflictPolicy.toExtractPolicy(),
                                 onBack = { openArchivePath = null },
                                 onStartTransfer = {
                                     openArchivePath = null
@@ -279,6 +301,7 @@ fun CrimsonApp(themePrefs: ThemePrefs) {
                                 currentDir = currentDir,
                                 internalRoot = internalRoot,
                                 browserPrefs = browserPrefs,
+                                appSettings = appSettings,
                                 scrollMemory = scrollMemory,
                                 onNavigate = { currentDir = it },
                                 onRequestExit = handleRootBack,
@@ -286,6 +309,7 @@ fun CrimsonApp(themePrefs: ThemePrefs) {
                                 onOpenArchive = { openArchivePath = it },
                                 onOpenTransfers = { currentTab = AppTab.TRANSFERS },
                                 onOpenThemes = { currentTab = AppTab.THEMES },
+                                onOpenSettings = { showSettings = true },
                                 onEditTextFile = { editingFile = it },
                                 onOpenPackStudio = { path -> activeTool = ActiveTool.PackStudio(path) },
                                 onOpenChecksums = { path -> activeTool = ActiveTool.Checksums(path) },

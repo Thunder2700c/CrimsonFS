@@ -113,6 +113,7 @@ fun BiometricGateScreen(
 fun SecurityLockScreen(
     internalRoot: String,
     onBack: () -> Unit,
+    onOpenSettings: () -> Unit,
     onMessage: (String) -> Unit,
 ) {
     val palette = LocalCrimsonPalette.current
@@ -120,16 +121,6 @@ fun SecurityLockScreen(
     val scope = rememberCoroutineScope()
     val prefs by SecurityLockStore.flow(context).collectAsState(initial = SecurityLockPrefs())
     var addPath by remember { mutableStateOf("$internalRoot/Documents") }
-
-    val authLauncher = rememberAuthenticationLauncher { result ->
-        when (result) {
-            is AuthenticationResult.Success -> {
-                scope.launch { SecurityLockStore.setAppLock(context, !prefs.appLockEnabled) }
-            }
-            is AuthenticationResult.Error -> onMessage(result.errString.toString())
-            is AuthenticationResult.CustomFallbackSelected -> {}
-        }
-    }
 
     BackHandler { onBack() }
 
@@ -173,19 +164,17 @@ fun SecurityLockScreen(
                 ) {
                     Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("Lock CrimsonFS on launch", color = palette.text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-                            Text("Require fingerprint, face, or device PIN", color = palette.muted, fontSize = 12.sp)
+                            Text(
+                                if (prefs.appLockEnabled) "App Launch Lock is ON" else "App Launch Lock is OFF",
+                                color = palette.text,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 14.sp,
+                            )
+                            Text("Configure the app lock toggle in Settings → Security.", color = palette.muted, fontSize = 12.sp)
                         }
-                        Switch(
-                            checked = prefs.appLockEnabled,
-                            onCheckedChange = {
-                                val req = biometricRequest(
-                                    title = "Confirm identity",
-                                    authFallbacks = arrayOf(DeviceCredential),
-                                ) { setIsConfirmationRequired(false) }
-                                authLauncher.launch(req)
-                            },
-                        )
+                        OutlinedButton(onClick = onOpenSettings) {
+                            Text("Settings", color = palette.accent, fontSize = 12.sp)
+                        }
                     }
                 }
             }

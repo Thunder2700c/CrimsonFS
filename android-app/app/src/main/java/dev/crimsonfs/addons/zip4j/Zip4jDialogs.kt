@@ -27,13 +27,14 @@ import dev.crimsonfs.ui.theme.LocalCrimsonPalette
 @Composable
 fun EncryptedSplitZipDialog(
     defaultName: String,
+    defaultSplitPreset: SplitPartPreset = SplitPartPreset.NONE,
     onDismiss: () -> Unit,
     onConfirm: (baseName: String, password: CharArray?, splitBytes: Long?) -> Unit,
 ) {
     val palette = LocalCrimsonPalette.current
     var baseName by remember { mutableStateOf(defaultName) }
     var password by remember { mutableStateOf("") }
-    var selectedSplit by remember { mutableStateOf(SplitPartPreset.NONE) }
+    var selectedSplit by remember(defaultSplitPreset) { mutableStateOf(defaultSplitPreset) }
 
     AlertDialog(
         onDismissRequest = onDismiss,

@@ -62,6 +62,7 @@ import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.SelectAll
+import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.Storage
 import androidx.compose.material.icons.outlined.VerifiedUser
@@ -115,6 +116,7 @@ import dev.crimsonfs.addons.trash.TrashManager
 import dev.crimsonfs.addons.zip4j.EncryptedSplitZipDialog
 import dev.crimsonfs.addons.zip4j.Zip4jManager
 import dev.crimsonfs.addons.zip4j.Zip4jResult
+import dev.crimsonfs.core.AppSettings
 import dev.crimsonfs.core.BrowserPrefs
 import dev.crimsonfs.core.BrowserPrefsStore
 import dev.crimsonfs.core.ClipboardEntry
@@ -159,6 +161,7 @@ fun FilesScreen(
     currentDir: String,
     internalRoot: String,
     browserPrefs: BrowserPrefs,
+    appSettings: AppSettings,
     scrollMemory: MutableMap<String, Pair<Int, Int>>,
     onNavigate: (String) -> Unit,
     onRequestExit: () -> Unit,
@@ -166,6 +169,7 @@ fun FilesScreen(
     onOpenArchive: (String) -> Unit,
     onOpenTransfers: () -> Unit,
     onOpenThemes: () -> Unit,
+    onOpenSettings: () -> Unit,
     onEditTextFile: (File) -> Unit,
     onOpenPackStudio: (String) -> Unit,
     onOpenChecksums: (String) -> Unit,
@@ -517,8 +521,8 @@ fun FilesScreen(
                     ) {
                         Icon(Icons.Outlined.Refresh, contentDescription = "Refresh", tint = palette.text, modifier = Modifier.size(20.dp))
                     }
-                    IconButton(onClick = onOpenThemes, modifier = Modifier.size(38.dp)) {
-                        Icon(Icons.Outlined.Palette, contentDescription = "Themes", tint = palette.text, modifier = Modifier.size(20.dp))
+                    IconButton(onClick = onOpenSettings, modifier = Modifier.size(38.dp)) {
+                        Icon(Icons.Outlined.Settings, contentDescription = "Settings", tint = palette.text, modifier = Modifier.size(20.dp))
                     }
                 }
 
@@ -582,9 +586,9 @@ fun FilesScreen(
                 }
             }
 
-            // Show storage usage bar only at Internal Storage root so subfolders fit maximum rows.
+            // Show storage usage bar at root, or inside subfolders when enabled in Settings.
             val summary = spaceSummary
-            if (isAtRoot && !inSelectionMode && !searchVisible && summary != null && summary.totalBytes > 0L) {
+            if ((isAtRoot || appSettings.showStorageCardInSubfolders) && !inSelectionMode && !searchVisible && summary != null && summary.totalBytes > 0L) {
                 Spacer(Modifier.height(4.dp))
                 Surface(
                     color = palette.surface,
@@ -970,7 +974,12 @@ fun FilesScreen(
                         activeSheetItem = null
                         val dest = File(item.path).parent ?: currentDir
                         runWithNotifPermission {
-                            TransferManager.startExtract(context, item.path, dest, ConflictPolicy.OVERWRITE)
+                            TransferManager.startExtract(
+                                context,
+                                item.path,
+                                dest,
+                                appSettings.defaultConflictPolicy.toExtractPolicy(),
+                            )
                             onOpenTransfers()
                         }
                     }
@@ -1006,7 +1015,17 @@ fun FilesScreen(
                 }
                 SheetActionRow(Icons.Outlined.Delete, "Delete") {
                     activeSheetItem = null
-                    activeDialog = FilesDialog.Delete(listOf(item))
+                    if (!trashEnabled && !appSettings.confirmPermanentDelete) {
+                        scope.launch {
+                            val ok = withContext(Dispatchers.IO) { storage.delete(item.path) is StorageResult.Ok }
+                            selectedPaths = emptySet()
+                            DirectoryLoader.invalidate(currentDir)
+                            TransferManager.bumpRefresh()
+                            onMessage(if (ok) "Deleted '${item.name}'" else "Failed to delete '${item.name}'")
+                        }
+                    } else {
+                        activeDialog = FilesDialog.Delete(listOf(item))
+                    }
                 }
                 SheetActionRow(Icons.Outlined.FolderZip, "Compress") {
                     activeSheetItem = null
@@ -1179,7 +1198,9 @@ fun FilesScreen(
         is FilesDialog.Compress -> {
             val defaultBase = if (dlg.items.size == 1) FileOps.splitStemAndExt(dlg.items.first().name).stem else "archive"
             var archiveBase by remember(dlg.items) { mutableStateOf(defaultBase) }
-            var selectedFmt by remember(dlg.items) { mutableStateOf(OutputFormat.ZIP) }
+            var selectedFmt by remember(dlg.items, appSettings.defaultArchiveFormat) {
+                mutableStateOf(appSettings.defaultArchiveFormat)
+            }
             // Full Android codec set: zlib + lzma/xz + static libzstd + static liblz4.
             val choices = remember {
                 listOf(
@@ -1242,6 +1263,7 @@ fun FilesScreen(
             val defaultBase = if (dlg.items.size == 1) FileOps.splitStemAndExt(dlg.items.first().name).stem else "secure_archive"
             EncryptedSplitZipDialog(
                 defaultName = defaultBase,
+                defaultSplitPreset = appSettings.defaultSplitPreset,
                 onDismiss = { activeDialog = null },
                 onConfirm = { baseName, password, splitBytes ->
                     val outFile = File(currentDir, "$baseName.zip")

@@ -89,6 +89,7 @@ private const val ARCHIVE_PAGE_SIZE = 2000L
 @Composable
 fun ArchiveScreen(
     archivePath: String,
+    defaultExtractConflict: ConflictPolicy,
     onBack: () -> Unit,
     onStartTransfer: () -> Unit,
     onOpenPackStudio: (String) -> Unit,
@@ -327,7 +328,7 @@ fun ArchiveScreen(
                                     }
                                 }
                             } else {
-                                TransferManager.startExtract(context, archivePath, dest, ConflictPolicy.OVERWRITE)
+                                TransferManager.startExtract(context, archivePath, dest, defaultExtractConflict)
                                 onStartTransfer()
                             }
                         },
