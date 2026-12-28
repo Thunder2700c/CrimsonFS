@@ -65,7 +65,7 @@ fun BiometricGateScreen(
                 onUnlocked()
             }
             is AuthenticationResult.Error -> {
-                errorMsg = result.errorMessage.toString()
+                errorMsg = result.errString.toString()
             }
             is AuthenticationResult.CustomFallbackSelected -> {}
         }
@@ -126,7 +126,7 @@ fun SecurityLockScreen(
             is AuthenticationResult.Success -> {
                 scope.launch { SecurityLockStore.setAppLock(context, !prefs.appLockEnabled) }
             }
-            is AuthenticationResult.Error -> onMessage(result.errorMessage.toString())
+            is AuthenticationResult.Error -> onMessage(result.errString.toString())
             is AuthenticationResult.CustomFallbackSelected -> {}
         }
     }
