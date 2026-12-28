@@ -48,10 +48,12 @@ import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.DriveFileRenameOutline
 import androidx.compose.material.icons.outlined.Extension
+import androidx.compose.material.icons.outlined.Fingerprint
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.FolderZip
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Menu
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.NoteAdd
@@ -61,6 +63,7 @@ import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.SelectAll
 import androidx.compose.material.icons.outlined.Share
+import androidx.compose.material.icons.outlined.Storage
 import androidx.compose.material.icons.outlined.VerifiedUser
 import androidx.compose.material.icons.outlined.VideoFile
 import androidx.compose.material3.AlertDialog
@@ -108,6 +111,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import dev.crimsonfs.R
+import dev.crimsonfs.addons.zip4j.EncryptedSplitZipDialog
+import dev.crimsonfs.addons.zip4j.Zip4jManager
+import dev.crimsonfs.addons.zip4j.Zip4jResult
 import dev.crimsonfs.core.BrowserPrefs
 import dev.crimsonfs.core.BrowserPrefsStore
 import dev.crimsonfs.core.ClipboardEntry
@@ -139,6 +145,7 @@ private sealed interface FilesDialog {
     data class Rename(val item: FileUiItem) : FilesDialog
     data class Delete(val items: List<FileUiItem>) : FilesDialog
     data class Compress(val items: List<FileUiItem>) : FilesDialog
+    data class EncryptedZip(val items: List<FileUiItem>) : FilesDialog
     data class Properties(val items: List<FileUiItem>) : FilesDialog
     data object NewFolder : FilesDialog
     data object NewFile : FilesDialog
@@ -159,6 +166,11 @@ fun FilesScreen(
     onOpenTransfers: () -> Unit,
     onOpenThemes: () -> Unit,
     onEditTextFile: (File) -> Unit,
+    onOpenPackStudio: (String) -> Unit,
+    onOpenChecksums: (String) -> Unit,
+    onOpenApkInspector: (String) -> Unit,
+    onOpenSqliteViewer: (String) -> Unit,
+    onOpenHexViewer: (String) -> Unit,
     onMessage: (String) -> Unit,
 ) {
     val palette = LocalCrimsonPalette.current
@@ -1000,6 +1012,33 @@ fun FilesScreen(
                         activeSheetItem = null
                         onEditTextFile(File(item.path))
                     }
+                    SheetActionRow(Icons.Outlined.Fingerprint, "Checksums (CRC32 / MD5 / SHA)") {
+                        activeSheetItem = null
+                        onOpenChecksums(item.path)
+                    }
+                    SheetActionRow(Icons.Outlined.Code, "Hex Viewer") {
+                        activeSheetItem = null
+                        onOpenHexViewer(item.path)
+                    }
+                    val lower = item.name.lowercase()
+                    if (lower.endsWith(".apk") || lower.endsWith(".xapk") || lower.endsWith(".apkm") || lower.endsWith(".apks")) {
+                        SheetActionRow(Icons.Outlined.Android, "Inspect APK / bundle") {
+                            activeSheetItem = null
+                            onOpenApkInspector(item.path)
+                        }
+                    }
+                    if (lower.endsWith(".db") || lower.endsWith(".sqlite") || lower.endsWith(".sqlite3") || lower.endsWith(".db3")) {
+                        SheetActionRow(Icons.Outlined.Storage, "SQLite Viewer (read-only)") {
+                            activeSheetItem = null
+                            onOpenSqliteViewer(item.path)
+                        }
+                    }
+                    if (lower.endsWith(".mcpack") || lower.endsWith(".mcaddon")) {
+                        SheetActionRow(Icons.Outlined.Extension, "Pack Studio (validate / UUID)") {
+                            activeSheetItem = null
+                            onOpenPackStudio(item.path)
+                        }
+                    }
                     SheetActionRow(Icons.Outlined.Share, "Share") {
                         activeSheetItem = null
                         ShareHelper.shareFiles(context, listOf(File(item.path))).onFailure {
@@ -1013,6 +1052,11 @@ fun FilesScreen(
                             onMessage(it.message ?: "No app available to open this file.")
                         }
                         Unit
+                    }
+                } else {
+                    SheetActionRow(Icons.Outlined.Extension, "Open in Pack Studio") {
+                        activeSheetItem = null
+                        onOpenPackStudio(item.path)
                     }
                 }
                 SheetActionRow(Icons.Outlined.Info, "Properties") {
@@ -1104,8 +1148,17 @@ fun FilesScreen(
             val defaultBase = if (dlg.items.size == 1) FileOps.splitStemAndExt(dlg.items.first().name).stem else "archive"
             var archiveBase by remember(dlg.items) { mutableStateOf(defaultBase) }
             var selectedFmt by remember(dlg.items) { mutableStateOf(OutputFormat.ZIP) }
-            // Matches codecs compiled into Android arm64-v8a libarchive.so (zlib + lzma/xz).
-            val choices = remember { listOf(OutputFormat.ZIP, OutputFormat.TAR, OutputFormat.TAR_GZ, OutputFormat.TAR_XZ) }
+            // Full Android codec set: zlib + lzma/xz + static libzstd + static liblz4.
+            val choices = remember {
+                listOf(
+                    OutputFormat.ZIP,
+                    OutputFormat.TAR,
+                    OutputFormat.TAR_GZ,
+                    OutputFormat.TAR_ZST,
+                    OutputFormat.TAR_XZ,
+                    OutputFormat.TAR_LZ4,
+                )
+            }
             AlertDialog(
                 onDismissRequest = { activeDialog = null },
                 containerColor = palette.surface,
@@ -1129,6 +1182,12 @@ fun FilesScreen(
                                 Text(fmt.label, color = palette.text, fontSize = 13.5.sp)
                             }
                         }
+                        Spacer(Modifier.height(6.dp))
+                        TextButton(onClick = { activeDialog = FilesDialog.EncryptedZip(dlg.items) }) {
+                            Icon(Icons.Outlined.Lock, contentDescription = null, tint = palette.accent, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("AES-256 Encrypted / Split ZIP…", color = palette.accent, fontWeight = FontWeight.SemiBold)
+                        }
                     }
                 },
                 confirmButton = {
@@ -1145,6 +1204,31 @@ fun FilesScreen(
                     }) { Text("Create", color = palette.accent, fontWeight = FontWeight.Bold) }
                 },
                 dismissButton = { TextButton(onClick = { activeDialog = null }) { Text("Cancel", color = palette.muted) } },
+            )
+        }
+        is FilesDialog.EncryptedZip -> {
+            val defaultBase = if (dlg.items.size == 1) FileOps.splitStemAndExt(dlg.items.first().name).stem else "secure_archive"
+            EncryptedSplitZipDialog(
+                defaultName = defaultBase,
+                onDismiss = { activeDialog = null },
+                onConfirm = { baseName, password, splitBytes ->
+                    val outFile = File(currentDir, "$baseName.zip")
+                    val srcFiles = dlg.items.map { File(it.path) }
+                    selectedPaths = emptySet()
+                    activeDialog = null
+                    onMessage("Creating ${outFile.name}…")
+                    scope.launch {
+                        val res = withContext(Dispatchers.IO) {
+                            Zip4jManager.createZip(outFile, srcFiles, password, splitBytes)
+                        }
+                        DirectoryLoader.invalidate(currentDir)
+                        TransferManager.bumpRefresh()
+                        when (res) {
+                            is Zip4jResult.Ok -> onMessage("Created ${outFile.name}")
+                            is Zip4jResult.Error -> onMessage(res.message)
+                        }
+                    }
+                },
             )
         }
         is FilesDialog.Properties -> {

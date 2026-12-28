@@ -129,5 +129,7 @@ dependencies {
     // Optional privileged backend for /Android/data and /Android/obb (100% FOSS).
     implementation(libs.shizuku.api)
     implementation(libs.shizuku.provider)
+    // AES-256 encrypted ZIP, split ZIP, and atomic in-place ZIP/MCPACK editing (Apache-2.0).
+    implementation(libs.zip4j)
     testImplementation(libs.junit)
 }

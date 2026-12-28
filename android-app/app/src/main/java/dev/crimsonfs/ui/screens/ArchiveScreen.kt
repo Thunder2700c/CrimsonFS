@@ -1,6 +1,10 @@
 package dev.crimsonfs.ui.screens
 
+import android.net.Uri
+import android.provider.OpenableColumns
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -23,16 +27,23 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Description
+import androidx.compose.material.icons.outlined.Extension
 import androidx.compose.material.icons.outlined.Folder
+import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.VerifiedUser
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -51,6 +62,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.crimsonfs.addons.zip4j.ArchivePasswordDialog
+import dev.crimsonfs.addons.zip4j.Zip4jManager
+import dev.crimsonfs.addons.zip4j.Zip4jResult
 import dev.crimsonfs.core.ArchiveBrowserRow
 import dev.crimsonfs.core.ArchiveEntry
 import dev.crimsonfs.core.ArchiveSummary
@@ -77,12 +91,62 @@ fun ArchiveScreen(
     archivePath: String,
     onBack: () -> Unit,
     onStartTransfer: () -> Unit,
+    onOpenPackStudio: (String) -> Unit,
     onMessage: (String) -> Unit,
 ) {
     val palette = LocalCrimsonPalette.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val name = remember(archivePath) { File(archivePath).name }
+    val archiveFile = remember(archivePath) { File(archivePath) }
+    val name = remember(archivePath) { archiveFile.name }
+    val lowerName = remember(name) { name.lowercase() }
+    val isEditableZip = remember(lowerName) {
+        lowerName.endsWith(".zip") || lowerName.endsWith(".mcpack") || lowerName.endsWith(".mcaddon")
+    }
+    val isBedrockPack = remember(lowerName) {
+        lowerName.endsWith(".mcpack") || lowerName.endsWith(".mcaddon")
+    }
+
+    var isEncrypted by remember(archivePath) { mutableStateOf(false) }
+    var isSplit by remember(archivePath) { mutableStateOf(false) }
+    var pwDialogDest by remember { mutableStateOf<String?>(null) }
+    var pwError by remember { mutableStateOf<String?>(null) }
+    var editingEntryPath by remember { mutableStateOf<String?>(null) }
+    var editingEntryText by remember { mutableStateOf("") }
+    var reloadTick by remember { mutableStateOf(0) }
+
+    val addFileLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.GetContent(),
+    ) { uri: Uri? ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                var pickedName = "added_file"
+                context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                    if (c.moveToFirst()) pickedName = c.getString(0) ?: pickedName
+                }
+                val tmp = File(context.cacheDir, "zip_add_${System.nanoTime()}_$pickedName")
+                try {
+                    context.contentResolver.openInputStream(uri)?.use { inp ->
+                        tmp.outputStream().use { out -> inp.copyTo(out, 256 * 1024) }
+                    } ?: return@withContext Zip4jResult.Error("Could not read selected file.")
+                    val entryPath = "$currentPrefix$pickedName"
+                    Zip4jManager.addFileInPlace(archiveFile, entryPath, tmp).let { r ->
+                        if (r is Zip4jResult.Ok) Zip4jResult.Ok(pickedName) else r as Zip4jResult.Error
+                    }
+                } finally {
+                    tmp.delete()
+                }
+            }
+            when (res) {
+                is Zip4jResult.Ok -> {
+                    reloadTick++
+                    onMessage("Added ${res.value} to $name")
+                }
+                is Zip4jResult.Error -> onMessage(res.message)
+            }
+        }
+    }
 
     var summary by remember(archivePath) { mutableStateOf<ArchiveSummary?>(null) }
     var allEntries by remember(archivePath) { mutableStateOf<List<ArchiveEntry>>(emptyList()) }
@@ -103,12 +167,21 @@ fun ArchiveScreen(
         }
     }
 
-    LaunchedEffect(archivePath) {
+    LaunchedEffect(archivePath, reloadTick) {
         loading = true
-        val fileSize = withContext(Dispatchers.IO) { runCatching { File(archivePath).length() }.getOrDefault(0L) }
+        val fileSize = withContext(Dispatchers.IO) { runCatching { archiveFile.length() }.getOrDefault(0L) }
         val skipSummary = FileOps.shouldSkipPreScan(archivePath, fileSize)
+        val (enc, split) = withContext(Dispatchers.IO) {
+            if (isEditableZip) {
+                Zip4jManager.isEncrypted(archiveFile) to Zip4jManager.isSplitArchive(archiveFile)
+            } else {
+                false to false
+            }
+        }
+        isEncrypted = enc
+        isSplit = split
         val (sum, page) = withContext(Dispatchers.IO) {
-            val s = if (skipSummary) null else CrimsonNative.inspectArchive(archivePath)
+            val s = if (skipSummary || enc) null else CrimsonNative.inspectArchive(archivePath)
             val p = CrimsonNative.listEntriesPage(archivePath, 0L, ARCHIVE_PAGE_SIZE)
             s to p
         }
@@ -155,10 +228,26 @@ fun ArchiveScreen(
                 Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "Back", tint = palette.text)
             }
             Column(modifier = Modifier.weight(1f)) {
-                Text(name, color = palette.text, fontWeight = FontWeight.Bold, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (isEncrypted) {
+                        Icon(Icons.Outlined.Lock, contentDescription = "Encrypted", tint = palette.warning, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(4.dp))
+                    }
+                    Text(name, color = palette.text, fontWeight = FontWeight.Bold, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
                 val meta = summary?.let { "${it.entryCount} items · ${FileOps.formatBytes(it.totalUncompressedBytes)} extracted" }
-                    ?: if (loading) "Scanning archive…" else "Archive ready"
+                    ?: if (loading) "Scanning archive…" else if (isEncrypted) "Encrypted ZIP (AES-256 / password)" else "Archive ready"
                 Text(meta, color = palette.muted, fontSize = 11.5.sp, fontFamily = FontFamily.Monospace)
+            }
+            if (isBedrockPack) {
+                IconButton(onClick = { onOpenPackStudio(archivePath) }) {
+                    Icon(Icons.Outlined.Extension, contentDescription = "Pack Studio", tint = palette.success)
+                }
+            }
+            if (isEditableZip && !isSplit && !isEncrypted) {
+                IconButton(onClick = { addFileLauncher.launch("*/*") }) {
+                    Icon(Icons.Outlined.Add, contentDescription = "Add file to archive", tint = palette.text)
+                }
             }
             IconButton(onClick = {
                 TransferManager.startTestArchive(context, archivePath)
@@ -224,20 +313,40 @@ fun ArchiveScreen(
                     Button(
                         onClick = {
                             val dest = File(archivePath).parent ?: return@Button
-                            TransferManager.startExtract(context, archivePath, dest, ConflictPolicy.OVERWRITE)
-                            onStartTransfer()
+                            if (isEncrypted || isSplit) {
+                                pwError = null
+                                if (isEncrypted) {
+                                    pwDialogDest = dest
+                                } else {
+                                    scope.launch {
+                                        val res = withContext(Dispatchers.IO) { Zip4jManager.extractZip(archiveFile, File(dest)) }
+                                        when (res) {
+                                            is Zip4jResult.Ok -> onMessage("Extracted ${res.value} entries")
+                                            is Zip4jResult.Error -> onMessage(res.message)
+                                        }
+                                    }
+                                }
+                            } else {
+                                TransferManager.startExtract(context, archivePath, dest, ConflictPolicy.OVERWRITE)
+                                onStartTransfer()
+                            }
                         },
                         colors = ButtonDefaults.buttonColors(containerColor = palette.accent, contentColor = palette.onAccent),
                         shape = RoundedCornerShape(9.dp),
                         modifier = Modifier.weight(1f),
                     ) {
-                        Text("Extract here", fontSize = 13.sp, maxLines = 1)
+                        Text(if (isEncrypted) "Unlock & extract" else "Extract here", fontSize = 13.sp, maxLines = 1)
                     }
                     OutlinedButton(
                         onClick = {
                             val dest = File(archivePath).parent + "/" + FileOps.splitStemAndExt(File(archivePath).name).stem
-                            TransferManager.startExtract(context, archivePath, dest, ConflictPolicy.RENAME)
-                            onStartTransfer()
+                            if (isEncrypted) {
+                                pwError = null
+                                pwDialogDest = dest
+                            } else {
+                                TransferManager.startExtract(context, archivePath, dest, ConflictPolicy.RENAME)
+                                onStartTransfer()
+                            }
                         },
                         shape = RoundedCornerShape(9.dp),
                         modifier = Modifier.weight(1f),
@@ -291,8 +400,22 @@ fun ArchiveScreen(
                     color = palette.surface,
                     border = BorderStroke(0.5.dp, palette.border),
                     modifier = Modifier.fillMaxWidth().clickable {
-                        if (row.isDir) currentPrefix = row.fullPath
-                        else onMessage("Use Extract here / Extract to folder to unpack ${row.name}")
+                        if (row.isDir) {
+                            currentPrefix = row.fullPath
+                        } else if (isEditableZip && !isSplit && !isEncrypted && row.sizeBytes <= 2L * 1024L * 1024L && FileOps.isEditableText(row.name)) {
+                            scope.launch {
+                                val res = withContext(Dispatchers.IO) { Zip4jManager.readEntryBytes(archiveFile, row.fullPath) }
+                                when (res) {
+                                    is Zip4jResult.Ok -> {
+                                        editingEntryPath = row.fullPath
+                                        editingEntryText = res.value.decodeToString()
+                                    }
+                                    is Zip4jResult.Error -> onMessage(res.message)
+                                }
+                            }
+                        } else {
+                            onMessage("Use Extract here / Extract to folder to unpack ${row.name}")
+                        }
                     },
                 ) {
                     Row(
@@ -322,6 +445,26 @@ fun ArchiveScreen(
                         }
                         if (row.isDir) {
                             Text("›", color = palette.muted, fontSize = 18.sp, modifier = Modifier.padding(horizontal = 6.dp))
+                        } else if (isEditableZip && !isSplit && !isEncrypted) {
+                            IconButton(
+                                onClick = {
+                                    scope.launch {
+                                        val res = withContext(Dispatchers.IO) {
+                                            Zip4jManager.removeEntryInPlace(archiveFile, row.fullPath)
+                                        }
+                                        when (res) {
+                                            is Zip4jResult.Ok -> {
+                                                reloadTick++
+                                                onMessage("Removed ${row.name}")
+                                            }
+                                            is Zip4jResult.Error -> onMessage(res.message)
+                                        }
+                                    }
+                                },
+                                modifier = Modifier.size(32.dp),
+                            ) {
+                                Icon(Icons.Outlined.Delete, contentDescription = "Delete entry", tint = palette.muted, modifier = Modifier.size(16.dp))
+                            }
                         }
                     }
                 }
@@ -368,5 +511,70 @@ fun ArchiveScreen(
                 }
             }
         }
+    }
+
+    pwDialogDest?.let { dest ->
+        ArchivePasswordDialog(
+            archiveName = name,
+            errorText = pwError,
+            onDismiss = { pwDialogDest = null; pwError = null },
+            onSubmit = { pw ->
+                scope.launch {
+                    val res = withContext(Dispatchers.IO) {
+                        Zip4jManager.extractZip(archiveFile, File(dest), pw)
+                    }
+                    when (res) {
+                        is Zip4jResult.Ok -> {
+                            pwDialogDest = null
+                            pwError = null
+                            onMessage("Extracted ${res.value} encrypted entries")
+                        }
+                        is Zip4jResult.Error -> {
+                            if (res.wrongPassword) pwError = res.message
+                            else {
+                                pwDialogDest = null
+                                onMessage(res.message)
+                            }
+                        }
+                    }
+                }
+            },
+        )
+    }
+
+    editingEntryPath?.let { entryPath ->
+        AlertDialog(
+            onDismissRequest = { editingEntryPath = null },
+            containerColor = palette.surface,
+            title = { Text("Edit in place: ${File(entryPath).name}", color = palette.text, fontSize = 15.sp) },
+            text = {
+                OutlinedTextField(
+                    value = editingEntryText,
+                    onValueChange = { editingEntryText = it },
+                    minLines = 6,
+                    maxLines = 14,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val bytes = editingEntryText.encodeToByteArray()
+                    editingEntryPath = null
+                    scope.launch {
+                        val res = withContext(Dispatchers.IO) {
+                            Zip4jManager.replaceEntryBytesInPlace(archiveFile, entryPath, bytes)
+                        }
+                        when (res) {
+                            is Zip4jResult.Ok -> {
+                                reloadTick++
+                                onMessage("Updated $entryPath atomically")
+                            }
+                            is Zip4jResult.Error -> onMessage(res.message)
+                        }
+                    }
+                }) { Text("Save", color = palette.accent, fontWeight = FontWeight.Bold) }
+            },
+            dismissButton = { TextButton(onClick = { editingEntryPath = null }) { Text("Cancel", color = palette.muted) } },
+        )
     }
 }

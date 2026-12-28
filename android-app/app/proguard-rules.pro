@@ -22,3 +22,7 @@
 -keepnames class kotlinx.coroutines.internal.MainDispatcherFactory {}
 -keepnames class kotlinx.coroutines.CoroutineExceptionHandler {}
 -dontwarn kotlinx.coroutines.**
+
+# zip4j (AES-256 ZIP, split ZIP, in-place entry edits)
+-keep class net.lingala.zip4j.** { *; }
+-dontwarn net.lingala.zip4j.**

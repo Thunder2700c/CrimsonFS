@@ -12,7 +12,7 @@ permissions:
 env:
   BLOOD_VERSION: "0.0.25"
   NDK_VERSION: "28.0.13004108"
-  LIBARCHIVE_VERSION: "3.8.5"
+  LIBARCHIVE_VERSION: "3.8.12"
   ZSTD_VERSION: "1.5.7"
   LZ4_VERSION: "1.10.0"
   BASE_VERSION: "0.1.0"
@@ -83,7 +83,7 @@ jobs:
             python3 tools/generate_icons.py --input design/crimsonfs_logo.png --res android-app/app/src/main/res --bg "#0B0B0F"
           fi
 
-      - name: Cross-compile minimal FOSS libarchive (${{ env.LIBARCHIVE_VERSION }}) for arm64-v8a
+      - name: Cross-compile static zstd (${{ env.ZSTD_VERSION }}), lz4 (${{ env.LZ4_VERSION }}) & FOSS libarchive (${{ env.LIBARCHIVE_VERSION }}) for arm64-v8a
         env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_SDK_ROOT }}/ndk/${{ env.NDK_VERSION }}
         run: |
@@ -100,21 +100,56 @@ jobs:
             -DANDROID_PLATFORM=android-28
             -DCMAKE_BUILD_TYPE=Release
             -DCMAKE_INSTALL_PREFIX="$DEPS_ROOT/prefix"
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON
             -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-z,max-page-size=16384"
             -DCMAKE_PLATFORM_NO_VERSIONED_SONAME=ON
           )
 
-          curl -fsSL "https://github.com/libarchive/libarchive/releases/download/v${LIBARCHIVE_VERSION}/libarchive-${LIBARCHIVE_VERSION}.tar.gz" | tar -xz -C "$DEPS_ROOT/src"
-          cmake -S "$DEPS_ROOT/src/libarchive-${LIBARCHIVE_VERSION}" -B "$DEPS_ROOT/build-libarchive" \
+          # 1. Static libzstd
+          curl -fsSL "https://github.com/facebook/zstd/releases/download/v${ZSTD_VERSION}/zstd-${ZSTD_VERSION}.tar.gz" | tar -xz -C "$DEPS_ROOT/src"
+          cmake -S "$DEPS_ROOT/src/zstd-${ZSTD_VERSION}/build/cmake" -B "$DEPS_ROOT/build-zstd" \
             "${COMMON_CMAKE[@]}" \
+            -DZSTD_BUILD_SHARED=OFF -DZSTD_BUILD_STATIC=ON \
+            -DZSTD_BUILD_PROGRAMS=OFF -DZSTD_BUILD_TESTS=OFF -DZSTD_MULTITHREAD_SUPPORT=OFF
+          cmake --build "$DEPS_ROOT/build-zstd" --parallel
+          cmake --install "$DEPS_ROOT/build-zstd"
+
+          # 2. Static liblz4
+          curl -fsSL "https://github.com/lz4/lz4/releases/download/v${LZ4_VERSION}/lz4-${LZ4_VERSION}.tar.gz" | tar -xz -C "$DEPS_ROOT/src"
+          cmake -S "$DEPS_ROOT/src/lz4-${LZ4_VERSION}/build/cmake" -B "$DEPS_ROOT/build-lz4" \
+            "${COMMON_CMAKE[@]}" \
+            -DBUILD_SHARED_LIBS=OFF -DBUILD_STATIC_LIBS=ON \
+            -DLZ4_BUILD_CLI=OFF -DLZ4_BUILD_LEGACY_LZ4C=OFF
+          cmake --build "$DEPS_ROOT/build-lz4" --parallel
+          cmake --install "$DEPS_ROOT/build-lz4"
+
+          # 3. libarchive 3.8.12 + verify CVE-2026-14164 (PR #3071) RAR5 filtered_buf NULL reset
+          curl -fsSL "https://github.com/libarchive/libarchive/releases/download/v${LIBARCHIVE_VERSION}/libarchive-${LIBARCHIVE_VERSION}.tar.gz" | tar -xz -C "$DEPS_ROOT/src"
+          LA_SRC="$DEPS_ROOT/src/libarchive-${LIBARCHIVE_VERSION}"
+          python3 - "$LA_SRC/libarchive/archive_read_support_format_rar5.c" <<'PY'
+          import pathlib, sys
+          p = pathlib.Path(sys.argv[1])
+          txt = p.read_text(encoding="utf-8", errors="replace")
+          if "free(rar5->cstate.filtered_buf);" in txt and "rar5->cstate.filtered_buf = NULL;" in txt:
+              print("PASS: Verified CVE-2026-14164 RAR5 filtered_buf NULL-reset fix in source tarball.")
+          else:
+              sys.exit("FAIL: CVE-2026-14164 RAR5 filtered_buf fix NOT found in libarchive source!")
+          PY
+
+          cmake -S "$LA_SRC" -B "$DEPS_ROOT/build-libarchive" \
+            "${COMMON_CMAKE[@]}" \
+            -DCMAKE_PREFIX_PATH="$DEPS_ROOT/prefix" \
             -DBUILD_SHARED_LIBS=ON \
             -DENABLE_TEST=OFF \
             -DENABLE_TAR=OFF -DENABLE_CAT=OFF -DENABLE_CPIO=OFF -DENABLE_UNZIP=OFF \
             -DENABLE_OPENSSL=OFF -DENABLE_LIBXML2=OFF -DENABLE_EXPAT=OFF \
             -DENABLE_ACL=OFF -DENABLE_XATTR=OFF -DENABLE_BZIP2=OFF \
-            -DENABLE_ZLIB=ON -DENABLE_LZMA=ON -DENABLE_ZSTD=OFF -DENABLE_LZ4=OFF
+            -DENABLE_ZLIB=ON -DENABLE_LZMA=ON \
+            -DENABLE_ZSTD=ON -DZSTD_INCLUDE_DIR="$DEPS_ROOT/prefix/include" -DZSTD_LIBRARY="$DEPS_ROOT/prefix/lib/libzstd.a" \
+            -DENABLE_LZ4=ON -DLZ4_INCLUDE_DIR="$DEPS_ROOT/prefix/include" -DLZ4_LIBRARY="$DEPS_ROOT/prefix/lib/liblz4.a"
           cmake --build "$DEPS_ROOT/build-libarchive" --parallel
           cmake --install "$DEPS_ROOT/build-libarchive"
+          grep -E "HAVE_ZSTD_H|HAVE_LZ4_H|HAVE_LIBZSTD|HAVE_LIBLZ4" "$DEPS_ROOT/build-libarchive/config.h" || true
           cp -L "$DEPS_ROOT/prefix/lib/libarchive.so" "$OUT_JNILIBS/libarchive.so"
           mkdir -p crimson-core/vendor/include crimson-core/vendor/lib
           cp "$DEPS_ROOT/prefix/include/archive.h" "$DEPS_ROOT/prefix/include/archive_entry.h" crimson-core/vendor/include/
@@ -223,6 +258,21 @@ jobs:
             echo "ERROR: Release APK must not be debuggable!" >&2
             exit 1
           fi
+
+          echo "=== APK size guard (target < 25 MB, warn > 22 MB, hard fail > 28 MB) ==="
+          APK_BYTES=$(stat -c%s "$RELEASE_APK")
+          python3 - "$APK_BYTES" <<'PY'
+          import sys
+          b = int(sys.argv[1])
+          mb = b / (1024 * 1024)
+          print(f"Release APK size: {b:,} bytes ({mb:.2f} MiB)")
+          if mb > 28.0:
+              sys.exit(f"FAIL: APK size {mb:.2f} MiB exceeds 28 MiB hard limit (IzzyOnDroid 30 MB cap)!")
+          if mb > 22.0:
+              print(f"::warning::APK size {mb:.2f} MiB is above 22 MiB warning threshold.")
+          else:
+              print("PASS: APK size comfortably below 22 MiB warning threshold.")
+          PY
 
           echo "=== 16 KiB ELF LOAD alignment check ==="
           READELF="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"

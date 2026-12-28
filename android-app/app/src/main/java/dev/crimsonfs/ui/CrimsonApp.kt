@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Build
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.Palette
@@ -39,7 +40,19 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import dev.crimsonfs.addons.ToolsHubScreen
+import dev.crimsonfs.addons.bedrock.PackStudioScreen
+import dev.crimsonfs.addons.inspectors.ApkInspectorScreen
+import dev.crimsonfs.addons.inspectors.ChecksumsScreen
+import dev.crimsonfs.addons.inspectors.HexViewerScreen
+import dev.crimsonfs.addons.inspectors.SqliteViewerScreen
 import dev.crimsonfs.core.BrowserPrefs
+import dev.crimsonfs.addons.ToolsHubScreen
+import dev.crimsonfs.addons.bedrock.PackStudioScreen
+import dev.crimsonfs.addons.inspectors.ApkInspectorScreen
+import dev.crimsonfs.addons.inspectors.ChecksumsScreen
+import dev.crimsonfs.addons.inspectors.HexViewerScreen
+import dev.crimsonfs.addons.inspectors.SqliteViewerScreen
 import dev.crimsonfs.core.BrowserPrefsStore
 import dev.crimsonfs.ui.screens.ArchiveScreen
 import dev.crimsonfs.ui.screens.FilesScreen
@@ -54,7 +67,16 @@ import java.io.File
 private enum class AppTab(val label: String) {
     FILES("Files"),
     TRANSFERS("Transfers"),
+    TOOLS("Tools"),
     THEMES("Themes"),
+}
+
+private sealed interface ActiveTool {
+    data class PackStudio(val path: String) : ActiveTool
+    data class Checksums(val path: String) : ActiveTool
+    data class ApkInspector(val path: String) : ActiveTool
+    data class SqliteViewer(val path: String) : ActiveTool
+    data class HexViewer(val path: String) : ActiveTool
 }
 
 @Composable
@@ -72,6 +94,7 @@ fun CrimsonApp(themePrefs: ThemePrefs) {
     var currentTab by remember { mutableStateOf(AppTab.FILES) }
     var currentDir by remember { mutableStateOf(internalRoot) }
     var openArchivePath by remember { mutableStateOf<String?>(null) }
+    var activeTool by remember { mutableStateOf<ActiveTool?>(null) }
     var editingFile by remember { mutableStateOf<File?>(null) }
     var lastBackPressMs by remember { mutableLongStateOf(0L) }
 
@@ -158,12 +181,14 @@ fun CrimsonApp(themePrefs: ThemePrefs) {
                         val icon = when (tab) {
                             AppTab.FILES -> Icons.Outlined.Folder
                             AppTab.TRANSFERS -> Icons.Outlined.Download
+                            AppTab.TOOLS -> Icons.Outlined.Build
                             AppTab.THEMES -> Icons.Outlined.Palette
                         }
                         val selected = currentTab == tab
                         NavigationBarItem(
                             selected = selected,
                             onClick = {
+                                activeTool = null
                                 if (tab != AppTab.FILES) openArchivePath = null
                                 currentTab = tab
                             },
@@ -186,7 +211,18 @@ fun CrimsonApp(themePrefs: ThemePrefs) {
                     .fillMaxSize()
                     .padding(innerPadding),
             ) {
-                when (currentTab) {
+                val tool = activeTool
+                if (tool != null) {
+                    val closeTool: () -> Unit = { activeTool = null }
+                    val showMsg: (String) -> Unit = { msg -> scope.launch { snackbar.showSnackbar(msg) }; Unit }
+                    when (tool) {
+                        is ActiveTool.PackStudio -> PackStudioScreen(tool.path, closeTool, showMsg)
+                        is ActiveTool.Checksums -> ChecksumsScreen(tool.path, closeTool, showMsg)
+                        is ActiveTool.ApkInspector -> ApkInspectorScreen(tool.path, closeTool)
+                        is ActiveTool.SqliteViewer -> SqliteViewerScreen(tool.path, closeTool)
+                        is ActiveTool.HexViewer -> HexViewerScreen(tool.path, closeTool)
+                    }
+                } else when (currentTab) {
                     AppTab.FILES -> {
                         val arch = openArchivePath
                         if (arch != null) {
@@ -197,6 +233,7 @@ fun CrimsonApp(themePrefs: ThemePrefs) {
                                     openArchivePath = null
                                     currentTab = AppTab.TRANSFERS
                                 },
+                                onOpenPackStudio = { path -> activeTool = ActiveTool.PackStudio(path) },
                                 onMessage = { msg -> scope.launch { snackbar.showSnackbar(msg) } },
                             )
                         } else {
@@ -212,11 +249,19 @@ fun CrimsonApp(themePrefs: ThemePrefs) {
                                 onOpenTransfers = { currentTab = AppTab.TRANSFERS },
                                 onOpenThemes = { currentTab = AppTab.THEMES },
                                 onEditTextFile = { editingFile = it },
+                                onOpenPackStudio = { path -> activeTool = ActiveTool.PackStudio(path) },
+                                onOpenChecksums = { path -> activeTool = ActiveTool.Checksums(path) },
+                                onOpenApkInspector = { path -> activeTool = ActiveTool.ApkInspector(path) },
+                                onOpenSqliteViewer = { path -> activeTool = ActiveTool.SqliteViewer(path) },
+                                onOpenHexViewer = { path -> activeTool = ActiveTool.HexViewer(path) },
                                 onMessage = { msg -> scope.launch { snackbar.showSnackbar(msg) } },
                             )
                         }
                     }
                     AppTab.TRANSFERS -> TransfersScreen()
+                    AppTab.TOOLS -> ToolsHubScreen(
+                        onOpenBatchInfo = { msg -> scope.launch { snackbar.showSnackbar(msg) }; Unit },
+                    )
                     AppTab.THEMES -> ThemesScreen(themePrefs = themePrefs)
                 }
             }
