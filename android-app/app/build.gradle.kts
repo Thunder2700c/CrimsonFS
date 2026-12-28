@@ -131,5 +131,10 @@ dependencies {
     implementation(libs.shizuku.provider)
     // AES-256 encrypted ZIP, split ZIP, and atomic in-place ZIP/MCPACK editing (Apache-2.0).
     implementation(libs.zip4j)
+    // Audio tag editor (LGPL-2.1+, documented in THIRD_PARTY_LICENSES.md & About screen).
+    implementation(libs.jaudiotagger)
+    // Device biometric / PIN lock inside CrimsonFS (Apache-2.0).
+    implementation(libs.androidx.biometric)
+    implementation(libs.androidx.biometric.compose)
     testImplementation(libs.junit)
 }

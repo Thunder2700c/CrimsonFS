@@ -26,3 +26,13 @@
 # zip4j (AES-256 ZIP, split ZIP, in-place entry edits)
 -keep class net.lingala.zip4j.** { *; }
 -dontwarn net.lingala.zip4j.**
+
+# jaudiotagger (audio metadata & cover art; LGPL-2.1+)
+-keep class org.jaudiotagger.** { *; }
+-dontwarn org.jaudiotagger.**
+-dontwarn java.awt.**
+-dontwarn javax.imageio.**
+
+# androidx.biometric
+-keep class androidx.biometric.** { *; }
+-dontwarn androidx.biometric.**

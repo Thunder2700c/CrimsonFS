@@ -40,19 +40,43 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import dev.crimsonfs.addons.AboutLicensesScreen
 import dev.crimsonfs.addons.ToolsHubScreen
 import dev.crimsonfs.addons.bedrock.PackStudioScreen
 import dev.crimsonfs.addons.inspectors.ApkInspectorScreen
 import dev.crimsonfs.addons.inspectors.ChecksumsScreen
 import dev.crimsonfs.addons.inspectors.HexViewerScreen
 import dev.crimsonfs.addons.inspectors.SqliteViewerScreen
+import dev.crimsonfs.addons.media.AudioTagEditorScreen
+import dev.crimsonfs.addons.media.TexturePreviewScreen
+import dev.crimsonfs.addons.security.BiometricGateScreen
+import dev.crimsonfs.addons.security.SecurityLockPrefs
+import dev.crimsonfs.addons.security.SecurityLockScreen
+import dev.crimsonfs.addons.security.SecurityLockStore
+import dev.crimsonfs.addons.storage.DuplicateFinderScreen
+import dev.crimsonfs.addons.storage.StorageAnalyzerScreen
+import dev.crimsonfs.addons.trash.TrashScreen
+import dev.crimsonfs.addons.vault.SnapshotVaultScreen
+import dev.crimsonfs.addons.wifi.WifiServerScreen
 import dev.crimsonfs.core.BrowserPrefs
+import dev.crimsonfs.addons.AboutLicensesScreen
 import dev.crimsonfs.addons.ToolsHubScreen
 import dev.crimsonfs.addons.bedrock.PackStudioScreen
 import dev.crimsonfs.addons.inspectors.ApkInspectorScreen
 import dev.crimsonfs.addons.inspectors.ChecksumsScreen
 import dev.crimsonfs.addons.inspectors.HexViewerScreen
 import dev.crimsonfs.addons.inspectors.SqliteViewerScreen
+import dev.crimsonfs.addons.media.AudioTagEditorScreen
+import dev.crimsonfs.addons.media.TexturePreviewScreen
+import dev.crimsonfs.addons.security.BiometricGateScreen
+import dev.crimsonfs.addons.security.SecurityLockPrefs
+import dev.crimsonfs.addons.security.SecurityLockScreen
+import dev.crimsonfs.addons.security.SecurityLockStore
+import dev.crimsonfs.addons.storage.DuplicateFinderScreen
+import dev.crimsonfs.addons.storage.StorageAnalyzerScreen
+import dev.crimsonfs.addons.trash.TrashScreen
+import dev.crimsonfs.addons.vault.SnapshotVaultScreen
+import dev.crimsonfs.addons.wifi.WifiServerScreen
 import dev.crimsonfs.core.BrowserPrefsStore
 import dev.crimsonfs.ui.screens.ArchiveScreen
 import dev.crimsonfs.ui.screens.FilesScreen
@@ -77,6 +101,15 @@ private sealed interface ActiveTool {
     data class ApkInspector(val path: String) : ActiveTool
     data class SqliteViewer(val path: String) : ActiveTool
     data class HexViewer(val path: String) : ActiveTool
+    data class AudioTags(val path: String) : ActiveTool
+    data class TexturePreview(val path: String) : ActiveTool
+    data class Vault(val pinPath: String? = null) : ActiveTool
+    data object StorageAnalyzer : ActiveTool
+    data object DuplicateFinder : ActiveTool
+    data object Trash : ActiveTool
+    data object SecurityLock : ActiveTool
+    data object WifiServer : ActiveTool
+    data object Licenses : ActiveTool
 }
 
 @Composable
@@ -89,7 +122,9 @@ fun CrimsonApp(themePrefs: ThemePrefs) {
 
     val internalRoot = remember { Environment.getExternalStorageDirectory().absolutePath }
     val browserPrefs by BrowserPrefsStore.flow(context).collectAsState(initial = BrowserPrefs())
+    val securityPrefs by SecurityLockStore.flow(context).collectAsState(initial = SecurityLockPrefs())
     val scrollMemory = remember { mutableMapOf<String, Pair<Int, Int>>() }
+    var unlockedFolders by remember { mutableStateOf<Set<String>>(emptySet()) }
 
     var currentTab by remember { mutableStateOf(AppTab.FILES) }
     var currentDir by remember { mutableStateOf(internalRoot) }
@@ -221,11 +256,32 @@ fun CrimsonApp(themePrefs: ThemePrefs) {
                         is ActiveTool.ApkInspector -> ApkInspectorScreen(tool.path, closeTool)
                         is ActiveTool.SqliteViewer -> SqliteViewerScreen(tool.path, closeTool)
                         is ActiveTool.HexViewer -> HexViewerScreen(tool.path, closeTool)
+                        is ActiveTool.AudioTags -> AudioTagEditorScreen(tool.path, closeTool, showMsg)
+                        is ActiveTool.TexturePreview -> TexturePreviewScreen(tool.path, closeTool, showMsg)
+                        is ActiveTool.Vault -> SnapshotVaultScreen(internalRoot, tool.pinPath, closeTool, showMsg)
+                        ActiveTool.StorageAnalyzer -> StorageAnalyzerScreen(currentDir, closeTool)
+                        ActiveTool.DuplicateFinder -> DuplicateFinderScreen(currentDir, closeTool, showMsg)
+                        ActiveTool.Trash -> TrashScreen(internalRoot, closeTool, showMsg)
+                        ActiveTool.SecurityLock -> SecurityLockScreen(internalRoot, closeTool, showMsg)
+                        ActiveTool.WifiServer -> WifiServerScreen(internalRoot, closeTool)
+                        ActiveTool.Licenses -> AboutLicensesScreen(closeTool)
                     }
                 } else when (currentTab) {
                     AppTab.FILES -> {
                         val arch = openArchivePath
-                        if (arch != null) {
+                        val folderNeedsUnlock = securityPrefs.lockedFolders.any { locked ->
+                            (currentDir == locked || currentDir.startsWith("$locked/")) && locked !in unlockedFolders
+                        }
+                        if (folderNeedsUnlock) {
+                            val matchLocked = securityPrefs.lockedFolders.first { locked ->
+                                currentDir == locked || currentDir.startsWith("$locked/")
+                            }
+                            BiometricGateScreen(
+                                title = "Locked folder",
+                                subtitle = File(matchLocked).name,
+                                onUnlocked = { unlockedFolders = unlockedFolders + matchLocked },
+                            )
+                        } else if (arch != null) {
                             ArchiveScreen(
                                 archivePath = arch,
                                 onBack = { openArchivePath = null },
@@ -254,12 +310,22 @@ fun CrimsonApp(themePrefs: ThemePrefs) {
                                 onOpenApkInspector = { path -> activeTool = ActiveTool.ApkInspector(path) },
                                 onOpenSqliteViewer = { path -> activeTool = ActiveTool.SqliteViewer(path) },
                                 onOpenHexViewer = { path -> activeTool = ActiveTool.HexViewer(path) },
+                                onOpenAudioTags = { path -> activeTool = ActiveTool.AudioTags(path) },
+                                onOpenTexturePreview = { path -> activeTool = ActiveTool.TexturePreview(path) },
+                                onOpenSnapshotVault = { path -> activeTool = ActiveTool.Vault(path) },
                                 onMessage = { msg -> scope.launch { snackbar.showSnackbar(msg) } },
                             )
                         }
                     }
                     AppTab.TRANSFERS -> TransfersScreen()
                     AppTab.TOOLS -> ToolsHubScreen(
+                        onOpenVault = { activeTool = ActiveTool.Vault(null) },
+                        onOpenStorageAnalyzer = { activeTool = ActiveTool.StorageAnalyzer },
+                        onOpenDuplicateFinder = { activeTool = ActiveTool.DuplicateFinder },
+                        onOpenTrash = { activeTool = ActiveTool.Trash },
+                        onOpenSecurityLock = { activeTool = ActiveTool.SecurityLock },
+                        onOpenWifiServer = { activeTool = ActiveTool.WifiServer },
+                        onOpenLicenses = { activeTool = ActiveTool.Licenses },
                         onOpenBatchInfo = { msg -> scope.launch { snackbar.showSnackbar(msg) }; Unit },
                     )
                     AppTab.THEMES -> ThemesScreen(themePrefs = themePrefs)

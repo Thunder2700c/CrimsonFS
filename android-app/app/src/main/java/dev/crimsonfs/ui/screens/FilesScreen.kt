@@ -111,6 +111,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import dev.crimsonfs.R
+import dev.crimsonfs.addons.trash.TrashManager
 import dev.crimsonfs.addons.zip4j.EncryptedSplitZipDialog
 import dev.crimsonfs.addons.zip4j.Zip4jManager
 import dev.crimsonfs.addons.zip4j.Zip4jResult
@@ -171,12 +172,16 @@ fun FilesScreen(
     onOpenApkInspector: (String) -> Unit,
     onOpenSqliteViewer: (String) -> Unit,
     onOpenHexViewer: (String) -> Unit,
+    onOpenAudioTags: (String) -> Unit,
+    onOpenTexturePreview: (String) -> Unit,
+    onOpenSnapshotVault: (String) -> Unit,
     onMessage: (String) -> Unit,
 ) {
     val palette = LocalCrimsonPalette.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val storage = remember { StandardStorageProvider() }
+    val trashEnabled by TrashManager.enabledFlow(context).collectAsState(initial = false)
 
     val clipboard by FileClipboard.state.collectAsState()
     val conflictPrompt by TransferManager.conflictPrompt.collectAsState()
@@ -1039,6 +1044,18 @@ fun FilesScreen(
                             onOpenPackStudio(item.path)
                         }
                     }
+                    if (lower.endsWith(".mp3") || lower.endsWith(".flac") || lower.endsWith(".ogg") || lower.endsWith(".m4a")) {
+                        SheetActionRow(Icons.Outlined.AudioFile, "Edit audio tags") {
+                            activeSheetItem = null
+                            onOpenAudioTags(item.path)
+                        }
+                    }
+                    if (lower.endsWith(".tga") || lower.endsWith(".dds")) {
+                        SheetActionRow(Icons.Outlined.Image, "Preview texture (TGA / DDS)") {
+                            activeSheetItem = null
+                            onOpenTexturePreview(item.path)
+                        }
+                    }
                     SheetActionRow(Icons.Outlined.Share, "Share") {
                         activeSheetItem = null
                         ShareHelper.shareFiles(context, listOf(File(item.path))).onFailure {
@@ -1057,6 +1074,10 @@ fun FilesScreen(
                     SheetActionRow(Icons.Outlined.Extension, "Open in Pack Studio") {
                         activeSheetItem = null
                         onOpenPackStudio(item.path)
+                    }
+                    SheetActionRow(Icons.Outlined.Archive, "Pin in Snapshot Vault") {
+                        activeSheetItem = null
+                        onOpenSnapshotVault(item.path)
                     }
                 }
                 SheetActionRow(Icons.Outlined.Info, "Properties") {
@@ -1122,24 +1143,35 @@ fun FilesScreen(
             AlertDialog(
                 onDismissRequest = { activeDialog = null },
                 containerColor = palette.surface,
-                title = { Text("Delete $label?", color = palette.text) },
-                text = { Text("This permanently deletes the selected items from storage.", color = palette.muted) },
+                title = { Text(if (trashEnabled) "Move $label to Recycle Bin?" else "Delete $label?", color = palette.text) },
+                text = {
+                    Text(
+                        if (trashEnabled) "Items will be moved to .crimsonfs_trash and can be restored from Toolbox → Recycle Bin."
+                        else "This permanently deletes the selected items from storage.",
+                        color = palette.muted,
+                    )
+                },
                 confirmButton = {
                     TextButton(onClick = {
                         scope.launch {
                             var failCount = 0
                             withContext(Dispatchers.IO) {
                                 dlg.items.forEach { it ->
-                                    if (storage.delete(it.path) !is StorageResult.Ok) failCount++
+                                    if (trashEnabled) {
+                                        if (TrashManager.moveToTrash(internalRoot, File(it.path)).isFailure) failCount++
+                                    } else {
+                                        if (storage.delete(it.path) !is StorageResult.Ok) failCount++
+                                    }
                                 }
                             }
                             selectedPaths = emptySet()
                             DirectoryLoader.invalidate(currentDir)
                             TransferManager.bumpRefresh()
-                            onMessage(if (failCount == 0) "Deleted $label" else "Failed to delete $failCount item(s)")
+                            val okMsg = if (trashEnabled) "Moved $label to Recycle Bin" else "Deleted $label"
+                            onMessage(if (failCount == 0) okMsg else "Failed on $failCount item(s)")
                             activeDialog = null
                         }
-                    }) { Text("Delete", color = palette.danger, fontWeight = FontWeight.Bold) }
+                    }) { Text(if (trashEnabled) "Move to Trash" else "Delete", color = palette.danger, fontWeight = FontWeight.Bold) }
                 },
                 dismissButton = { TextButton(onClick = { activeDialog = null }) { Text("Cancel", color = palette.muted) } },
             )
