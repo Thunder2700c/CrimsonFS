@@ -29,6 +29,7 @@ Package {
             "crimson_stream_list_count"
             "crimson_stream_inspect"
             "crimson_stream_list_json"
+            "crimson_stream_list_page_json"
             "crimson_stream_test_archive"
             "crimson_stream_extract_all"
             "crimson_stream_extract_with_handles"

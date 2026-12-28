@@ -113,31 +113,57 @@ class ArchiveTransferService : Service() {
                 finishJob("Native CrimsonFS engine is unavailable on this build.", isError = true)
                 return@launch
             }
-            val summary = CrimsonNative.inspectArchive(archivePath)
-            val totalExpected = summary?.totalUncompressedBytes ?: 0L
-            val preflight = StorageGuards.checkBeforeExtract(
-                destDir = destDir,
-                requiredBytes = totalExpected,
-                hasEntryOver4GiB = summary?.hasEntryOver4GiB ?: false,
-                likelyFat32 = false,
-            )
-            if (!preflight.ok) {
-                finishJob(preflight.message ?: "Insufficient storage space.", isError = true)
-                return@launch
+            val archiveSize = runCatching { File(archivePath).length() }.getOrDefault(0L)
+            val skipPreScan = FileOps.shouldSkipPreScan(archivePath, archiveSize)
+            val totalExpected: Long = if (skipPreScan) {
+                // Single streaming pass for large sequential compressed streams (.tar.gz/.tar.xz/etc.).
+                val space = runCatching { StorageGuards.querySpace(destDir) }.getOrNull()
+                if (space != null && space.availableBytes < LOW_SPACE_SAFETY_BYTES) {
+                    finishJob("Not enough free space to start extraction (< 64 MB free).", isError = true)
+                    return@launch
+                }
+                0L
+            } else {
+                val summary = CrimsonNative.inspectArchive(archivePath)
+                val expected = summary?.totalUncompressedBytes ?: 0L
+                val preflight = StorageGuards.checkBeforeExtract(
+                    destDir = destDir,
+                    requiredBytes = expected,
+                    hasEntryOver4GiB = summary?.hasEntryOver4GiB ?: false,
+                    likelyFat32 = false,
+                )
+                if (!preflight.ok) {
+                    finishJob(preflight.message ?: "Insufficient storage space.", isError = true)
+                    return@launch
+                }
+                expected
             }
 
             val cancelH = CrimsonNative.nativeCancelCreate()
             val progressH = CrimsonNative.nativeProgressCreate()
             activeCancelHandle = cancelH
             val startNs = System.nanoTime()
+            val lowSpaceAborted = AtomicBoolean(false)
 
             val poller = launch {
                 while (isActive) {
+                    val freeNow = runCatching { StorageGuards.querySpace(destDir).availableBytes }.getOrDefault(Long.MAX_VALUE)
+                    if (freeNow < LOW_SPACE_SAFETY_BYTES) {
+                        lowSpaceAborted.set(true)
+                        CrimsonNative.nativeCancelSet(cancelH, true)
+                    }
                     val snap = CrimsonNative.readProgress(progressH)
                     if (snap != null && snap.totalBytes > 0L) {
                         val elapsed = ((System.nanoTime() - startNs) / 1_000_000_000.0).coerceAtLeast(0.1)
+                        val elapsedSec = elapsed.toLong()
                         val speed = (snap.totalBytes / elapsed).toLong()
                         val pct = if (totalExpected > 0L) ((snap.totalBytes * 100) / totalExpected).toInt().coerceIn(0, 100) else 0
+                        val status = if (totalExpected > 0L) "$pct%" else "Streaming…"
+                        val notifDetail = if (totalExpected > 0L) {
+                            "${snap.currentPath} · ${FileOps.formatBytes(speed)}/s"
+                        } else {
+                            "${FileOps.formatBytes(snap.totalBytes)} · ${FileOps.formatBytes(speed)}/s · ${FileOps.formatDuration(elapsedSec)}"
+                        }
                         TransferManager.updateJob(
                             TransferJobState(
                                 active = true,
@@ -146,10 +172,11 @@ class ArchiveTransferService : Service() {
                                 bytesDone = snap.totalBytes,
                                 bytesTotal = totalExpected,
                                 speedBytesPerSec = speed,
-                                statusText = if (totalExpected > 0L) "$pct%" else "Working…",
+                                elapsedSec = elapsedSec,
+                                statusText = status,
                             ),
                         )
-                        notifyProgress("Extracting $archiveName", "${snap.currentPath} · ${FileOps.formatBytes(speed)}/s", pct, totalExpected == 0L)
+                        notifyProgress("Extracting $archiveName", notifDetail, pct, totalExpected == 0L)
                     }
                     delay(250L)
                 }
@@ -170,11 +197,12 @@ class ArchiveTransferService : Service() {
             CrimsonNative.nativeProgressDestroy(progressH)
             TransferManager.bumpRefresh()
 
-            when (rc) {
-                0 -> finishJob("Extracted ${outStats[0]} files", isError = false, totalDone = outStats[1])
-                -4 -> finishJob("Extraction cancelled", isError = false)
-                -3 -> finishJob("Blocked unsafe archive path (zip-slip protection)", isError = true)
-                -5 -> finishJob("Stopped due to file conflict", isError = true)
+            when {
+                lowSpaceAborted.get() -> finishJob("Stopped: low storage space (< 64 MB free). Partial file cleaned up.", isError = true)
+                rc == 0 -> finishJob("Extracted ${outStats[0]} files", isError = false, totalDone = outStats[1])
+                rc == -4 -> finishJob("Extraction cancelled", isError = false)
+                rc == -3 -> finishJob("Blocked unsafe archive path (zip-slip protection)", isError = true)
+                rc == -5 -> finishJob("Stopped due to file conflict", isError = true)
                 else -> finishJob("Extraction failed (code $rc)", isError = true)
             }
         }
@@ -536,6 +564,7 @@ class ArchiveTransferService : Service() {
 
     companion object {
         private const val STREAM_CHUNK_BYTES = 256 * 1024
+        private const val LOW_SPACE_SAFETY_BYTES = 64L * 1024L * 1024L // 64 MiB
         private const val CHANNEL_ID = "crimson_transfers"
         private const val NOTIF_ID = 1001
         private const val ACTION_EXTRACT = "dev.crimsonfs.action.EXTRACT"

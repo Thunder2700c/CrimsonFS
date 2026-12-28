@@ -1,6 +1,7 @@
 package dev.crimsonfs.core
 
 import org.json.JSONArray
+import org.json.JSONObject
 
 enum class FileKind(val code: Int) {
     REGULAR_FILE(0),
@@ -66,6 +67,13 @@ data class ArchiveEntry(
     val isSymlink: Boolean,
 )
 
+data class ArchiveListPage(
+    val entries: List<ArchiveEntry>,
+    val nextOffset: Long,
+    val hasMore: Boolean,
+    val truncated: Boolean,
+)
+
 data class ArchiveSummary(
     val entryCount: Long,
     val totalUncompressedBytes: Long,
@@ -104,6 +112,7 @@ object CrimsonNative {
     external fun nativeProgressDestroy(handle: Long)
     external fun nativeStreamInspect(archivePathUtf8: ByteArray, outStats: LongArray): Int
     external fun nativeStreamListJson(archivePathUtf8: ByteArray): String?
+    external fun nativeStreamListPageJson(archivePathUtf8: ByteArray, offset: Long, limit: Long): String?
     external fun nativeStreamTestArchive(archivePathUtf8: ByteArray, cancelHandle: Long, outBytes: LongArray): Int
     external fun nativeStreamExtract(
         archivePathUtf8: ByteArray,
@@ -158,6 +167,34 @@ object CrimsonNative {
                 )
             }
         }
+    }
+
+    fun listEntriesPage(path: String, offset: Long = 0L, limit: Long = 2000L): ArchiveListPage? {
+        if (!isLoaded) return null
+        val raw = nativeStreamListPageJson(path.encodeToByteArray(), offset, limit) ?: return null
+        return runCatching {
+            val root = JSONObject(raw)
+            val arr = root.getJSONArray("entries")
+            val entries = buildList(arr.length()) {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.getJSONObject(i)
+                    add(
+                        ArchiveEntry(
+                            path = obj.getString("path"),
+                            sizeBytes = obj.getLong("size"),
+                            isDir = obj.getBoolean("isDir"),
+                            isSymlink = obj.getBoolean("isSymlink"),
+                        ),
+                    )
+                }
+            }
+            ArchiveListPage(
+                entries = entries,
+                nextOffset = root.optLong("nextOffset", offset + entries.size),
+                hasMore = root.optBoolean("hasMore", false),
+                truncated = root.optBoolean("truncated", false),
+            )
+        }.getOrNull()
     }
 
     fun readProgress(progressHandle: Long): ProgressSnapshot? {

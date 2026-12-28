@@ -24,6 +24,7 @@ data class TransferJobState(
     val bytesDone: Long = 0L,
     val bytesTotal: Long = 0L,
     val speedBytesPerSec: Long = 0L,
+    val elapsedSec: Long = 0L,
     val statusText: String = "Idle",
     val isError: Boolean = false,
 )

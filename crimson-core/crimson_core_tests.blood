@@ -166,5 +166,15 @@ test "full round-trip: ZIP, TAR, TAR.GZ, TAR.ZST, conflict policies, atomic canc
         // 5. Live search finds created archive files
         let hits = live_search(root, "*.tar.*", 2u64, 20u64)
         assert hits.len() == 2u64
+
+        // 6. Paginated archive listing returns bounded pages without reading full archive list
+        let p0 = list_archive_page(zip_path, 0u64, 1u64)?
+        assert p0.entries.len() == 1u64
+        assert p0.next_offset == 1u64
+        assert p0.has_more
+        let p1 = list_archive_page(zip_path, 1u64, 10u64)?
+        assert p1.entries.len() == 1u64
+        assert p1.next_offset == 2u64
+        assert !p1.has_more
     }
 }

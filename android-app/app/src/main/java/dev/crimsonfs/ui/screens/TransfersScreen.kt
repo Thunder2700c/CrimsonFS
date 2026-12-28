@@ -86,16 +86,29 @@ fun TransfersScreen() {
                     }
                     if (job.active) {
                         Spacer(Modifier.height(12.dp))
-                        val frac = if (job.bytesTotal > 0L) (job.bytesDone.toFloat() / job.bytesTotal.toFloat()).coerceIn(0f, 1f) else 0f
-                        LinearProgressIndicator(
-                            progress = { frac },
-                            color = palette.accent,
-                            trackColor = palette.surfaceRaised,
-                            modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(99.dp)),
-                        )
+                        if (job.bytesTotal > 0L) {
+                            val frac = (job.bytesDone.toFloat() / job.bytesTotal.toFloat()).coerceIn(0f, 1f)
+                            LinearProgressIndicator(
+                                progress = { frac },
+                                color = palette.accent,
+                                trackColor = palette.surfaceRaised,
+                                modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(99.dp)),
+                            )
+                        } else {
+                            LinearProgressIndicator(
+                                color = palette.accent,
+                                trackColor = palette.surfaceRaised,
+                                modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(99.dp)),
+                            )
+                        }
                         Spacer(Modifier.height(8.dp))
+                        val leftLabel = if (job.bytesTotal > 0L) {
+                            "${FileOps.formatBytes(job.bytesDone)} / ${FileOps.formatBytes(job.bytesTotal)}"
+                        } else {
+                            "${FileOps.formatBytes(job.bytesDone)} · ${FileOps.formatDuration(job.elapsedSec)}"
+                        }
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            Text("${FileOps.formatBytes(job.bytesDone)} / ${FileOps.formatBytes(job.bytesTotal)}", color = palette.muted, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
+                            Text(leftLabel, color = palette.muted, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
                             Text("${FileOps.formatBytes(job.speedBytesPerSec)}/s", color = palette.text, fontSize = 12.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold)
                         }
                         Spacer(Modifier.height(12.dp))

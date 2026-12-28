@@ -36,8 +36,10 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -58,13 +60,17 @@ import dev.crimsonfs.core.FileOps
 import dev.crimsonfs.core.TransferManager
 import dev.crimsonfs.ui.theme.LocalCrimsonPalette
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 
+private const val ARCHIVE_PAGE_SIZE = 2000L
+
 /**
  * ZArchiver-style nested archive browser: shows one folder level at a time inside `.zip`,
- * `.tar*`, `.7z`, `.iso`, and `.mc*`, with hardware/gesture Back stepping up folder-by-folder
- * and a one-tap CRC/safety integrity Test button powered by Blood `crimson-core`.
+ * `.tar*`, `.7z`, `.iso`, and `.mc*`, with hardware/gesture Back stepping up folder-by-folder,
+ * bounded paginated entry loading (never OOMs on giant archives), and a one-tap CRC/safety
+ * integrity Test button powered by Blood `crimson-core`.
  */
 @Composable
 fun ArchiveScreen(
@@ -75,10 +81,15 @@ fun ArchiveScreen(
 ) {
     val palette = LocalCrimsonPalette.current
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val name = remember(archivePath) { File(archivePath).name }
 
     var summary by remember(archivePath) { mutableStateOf<ArchiveSummary?>(null) }
     var allEntries by remember(archivePath) { mutableStateOf<List<ArchiveEntry>>(emptyList()) }
+    var nextOffset by remember(archivePath) { mutableLongStateOf(0L) }
+    var hasMore by remember(archivePath) { mutableStateOf(false) }
+    var pageTruncated by remember(archivePath) { mutableStateOf(false) }
+    var loadingMore by remember(archivePath) { mutableStateOf(false) }
     var currentPrefix by remember(archivePath) { mutableStateOf("") }
     var visibleRows by remember(archivePath) { mutableStateOf<List<ArchiveBrowserRow>>(emptyList()) }
     var loading by remember(archivePath) { mutableStateOf(true) }
@@ -94,11 +105,25 @@ fun ArchiveScreen(
 
     LaunchedEffect(archivePath) {
         loading = true
-        val (sum, list) = withContext(Dispatchers.IO) {
-            CrimsonNative.inspectArchive(archivePath) to CrimsonNative.listEntries(archivePath)
+        val fileSize = withContext(Dispatchers.IO) { runCatching { File(archivePath).length() }.getOrDefault(0L) }
+        val skipSummary = FileOps.shouldSkipPreScan(archivePath, fileSize)
+        val (sum, page) = withContext(Dispatchers.IO) {
+            val s = if (skipSummary) null else CrimsonNative.inspectArchive(archivePath)
+            val p = CrimsonNative.listEntriesPage(archivePath, 0L, ARCHIVE_PAGE_SIZE)
+            s to p
         }
         summary = sum
-        allEntries = list
+        if (page != null) {
+            allEntries = page.entries
+            nextOffset = page.nextOffset
+            hasMore = page.hasMore
+            pageTruncated = page.truncated
+        } else {
+            allEntries = emptyList()
+            nextOffset = 0L
+            hasMore = false
+            pageTruncated = false
+        }
         loading = false
     }
 
@@ -182,7 +207,17 @@ fun ArchiveScreen(
         ) {
             Column(modifier = Modifier.padding(10.dp)) {
                 if (summary?.hasEntryOver4GiB == true) {
-                    Text("Contains a file > 4 GB (requires internal storage or exFAT).", color = palette.warning, fontSize = 11.5.sp)
+                    Text("Contains a file > 4 GB · Works on internal storage & exFAT (FAT32 SD cards max 4 GB).", color = palette.warning, fontSize = 11.5.sp)
+                    Spacer(Modifier.height(6.dp))
+                }
+                if (hasMore) {
+                    val countNote = summary?.let { " of ${it.entryCount}" } ?: ""
+                    val sizeNote = if (pageTruncated) " (page capped at 2 MiB JSON)" else ""
+                    Text(
+                        "Showing ${allEntries.size}$countNote entries$sizeNote. Load more to browse further — Extract here extracts ALL entries with no limit.",
+                        color = palette.warning,
+                        fontSize = 11.5.sp,
+                    )
                     Spacer(Modifier.height(6.dp))
                 }
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -288,6 +323,36 @@ fun ArchiveScreen(
                         if (row.isDir) {
                             Text("›", color = palette.muted, fontSize = 18.sp, modifier = Modifier.padding(horizontal = 6.dp))
                         }
+                    }
+                }
+            }
+            if (hasMore) {
+                item(key = "__load_more__") {
+                    OutlinedButton(
+                        enabled = !loadingMore,
+                        onClick = {
+                            loadingMore = true
+                            scope.launch {
+                                val next = withContext(Dispatchers.IO) {
+                                    CrimsonNative.listEntriesPage(archivePath, nextOffset, ARCHIVE_PAGE_SIZE)
+                                }
+                                if (next != null) {
+                                    allEntries = allEntries + next.entries
+                                    nextOffset = next.nextOffset
+                                    hasMore = next.hasMore
+                                    pageTruncated = next.truncated
+                                }
+                                loadingMore = false
+                            }
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 10.dp),
+                    ) {
+                        Text(
+                            if (loadingMore) "Loading…" else "Load next ${ARCHIVE_PAGE_SIZE.toInt()} entries",
+                            color = palette.accent,
+                            fontWeight = FontWeight.SemiBold,
+                        )
                     }
                 }
             }

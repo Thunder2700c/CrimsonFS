@@ -143,6 +143,80 @@ pub fn crimson_stream_list_json(
     }
 }
 
+/// C-ABI: serialize one bounded page of archive entries into UTF-8 JSON.
+/// Always emits valid JSON within `out_json`, returning `nextOffset`, `hasMore`, and `truncated`
+/// so huge archives never OOM or fail silently.
+@export("crimson_stream_list_page_json")
+pub fn crimson_stream_list_page_json(
+    archive_path_utf8: [u8],
+    offset: u64,
+    limit: u64,
+    mut out_json: [u8],
+    mut out_len: u64,
+) -> i32 {
+    let path: str = std.text.from_utf8_slice(archive_path_utf8) catch {
+        std.Malformed { .. } => return CABI_ERR_UTF8
+    }
+    if out_json.len() < 128u64 {
+        return CABI_ERR_BUF_SMALL
+    }
+    let budget: u64 = out_json.len() - 128u64
+    provide { LibArchive } {
+        try {
+            let page = list_archive_page(path, offset, limit)?
+            let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+            buf.push_str("{\"entries\":[")
+            let emitted: u64 = 0u64
+            let truncated: bool = for i in 0u64..page.entries.len() {
+                let e = page.entries[i]
+                let item_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+                if emitted > 0u64 { item_buf.push_byte(44u8) }
+                item_buf.push_str("{\"path\":")
+                push_json_escaped(mut item_buf, e.path)
+                item_buf.push_str(",\"size\":")
+                item_buf.push_u64(e.size)
+                item_buf.push_str(",\"isDir\":")
+                item_buf.push_str(if e.is_dir { "true" } else { "false" })
+                item_buf.push_str(",\"isSymlink\":")
+                item_buf.push_str(if e.is_symlink { "true" } else { "false" })
+                item_buf.push_byte(125u8)
+                let cur_len: u64 = buf.view_of().len()
+                let iv: [u8] = item_buf.view_of()
+                let add_len: u64 = iv.len()
+                if cur_len + add_len > budget {
+                    break true
+                }
+                for j in 0u64..add_len {
+                    buf.push_byte(iv[j])
+                }
+                emitted += 1u64
+            } else {
+                false
+            }
+            let has_more: bool = page.has_more || truncated
+            let next_off: u64 = offset + emitted
+            buf.push_str("],\"nextOffset\":")
+            buf.push_u64(next_off)
+            buf.push_str(",\"hasMore\":")
+            buf.push_str(if has_more { "true" } else { "false" })
+            buf.push_str(",\"truncated\":")
+            buf.push_str(if truncated { "true" } else { "false" })
+            buf.push_byte(125u8)
+            let v: [u8] = buf.view_of()
+            out_len = v.len()
+            if v.len() > out_json.len() {
+                return CABI_ERR_BUF_SMALL
+            }
+            for k in 0u64..v.len() {
+                out_json[k] = v[k]
+            }
+            CABI_OK
+        } catch {
+            e => map_archive_error(e)
+        }
+    }
+}
+
 /// C-ABI: integrity-test an archive (CRCs + path/symlink safety) without extracting to disk.
 @export("crimson_stream_test_archive")
 pub fn crimson_stream_test_archive(

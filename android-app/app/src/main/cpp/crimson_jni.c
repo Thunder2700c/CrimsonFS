@@ -125,7 +125,8 @@ Java_dev_crimsonfs_core_CrimsonNative_nativeStreamListJson(
     blood_thread_enter();
     uint64_t needed = 0;
     int32_t rc = crimson_stream_list_json((const uint8_t *)ptr, (size_t)len, buf, cap - 1, &needed);
-    if (rc == -10 && needed > 0 && needed <= (32u * 1024u * 1024u)) {
+    /* Bound legacy full-list JSON at 4 MiB; large archives use nativeStreamListPageJson. */
+    if (rc == -10 && needed > 0 && needed <= (4u * 1024u * 1024u)) {
         uint8_t *grown = (uint8_t *)realloc(buf, (size_t)needed + 1);
         if (grown) {
             buf = grown;
@@ -139,6 +140,41 @@ Java_dev_crimsonfs_core_CrimsonNative_nativeStreamListJson(
     jstring res = NULL;
     if (rc == 0 && trap == 0 && needed < cap) {
         buf[needed] = '\0';
+        res = (*env)->NewStringUTF(env, (const char *)buf);
+    }
+    free(buf);
+    return res;
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_crimsonfs_core_CrimsonNative_nativeStreamListPageJson(
+    JNIEnv *env, jobject thiz, jbyteArray archivePathUtf8, jlong offset, jlong limit
+) {
+    (void)thiz;
+    jsize len = 0;
+    jbyte *ptr = pin_bytes(env, archivePathUtf8, &len);
+    if (!ptr) return NULL;
+    const size_t cap = 2u * 1024u * 1024u; /* Fixed 2 MiB ceiling: zero OOM risk on huge archives. */
+    uint8_t *buf = (uint8_t *)malloc(cap);
+    if (!buf) {
+        (*env)->ReleaseByteArrayElements(env, archivePathUtf8, ptr, JNI_ABORT);
+        return NULL;
+    }
+    uint64_t safe_offset = offset > 0 ? (uint64_t)offset : 0u;
+    uint64_t safe_limit = limit > 0 ? (uint64_t)limit : 1000u;
+    blood_thread_enter();
+    uint64_t written = 0;
+    int32_t rc = crimson_stream_list_page_json(
+        (const uint8_t *)ptr, (size_t)len,
+        safe_offset, safe_limit,
+        buf, cap - 1, &written
+    );
+    int32_t trap = blood_last_trap_code();
+    blood_thread_leave();
+    (*env)->ReleaseByteArrayElements(env, archivePathUtf8, ptr, JNI_ABORT);
+    jstring res = NULL;
+    if (rc == 0 && trap == 0 && written < cap) {
+        buf[written] = '\0';
         res = (*env)->NewStringUTF(env, (const char *)buf);
     }
     free(buf);

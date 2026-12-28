@@ -148,4 +148,23 @@ class CrimsonCoreLogicTest {
         assertEquals("2.00 TB", FileOps.formatBytes(2L * 1_099_511_627_776L))
         assertEquals("5.0 GB", FileOps.formatBytes(5L * 1_073_741_824L))
     }
+
+    @Test
+    fun `shouldSkipPreScan skips only large sequential compressed streams`() {
+        val over = FileOps.PRE_SCAN_SKIP_THRESHOLD_BYTES + 1L
+        val under = FileOps.PRE_SCAN_SKIP_THRESHOLD_BYTES
+        assertTrue(FileOps.shouldSkipPreScan("/sdcard/Download/backup.tar.gz", over))
+        assertTrue(FileOps.shouldSkipPreScan("/sdcard/Download/game.tar.xz", over))
+        assertTrue(FileOps.shouldSkipPreScan("/sdcard/Download/dump.tar.zst", over))
+        assertFalse(FileOps.shouldSkipPreScan("/sdcard/Download/small.tar.gz", under))
+        assertFalse(FileOps.shouldSkipPreScan("/sdcard/Download/huge_game.zip", over))
+        assertFalse(FileOps.shouldSkipPreScan("/sdcard/Download/huge.tar", over))
+    }
+
+    @Test
+    fun `formatDuration formats mm ss and h mm ss`() {
+        assertEquals("00:00", FileOps.formatDuration(0L))
+        assertEquals("01:25", FileOps.formatDuration(85L))
+        assertEquals("1:02:03", FileOps.formatDuration(3723L))
+    }
 }

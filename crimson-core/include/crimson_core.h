@@ -35,6 +35,7 @@ extern int32_t crimson_stream_extract_with_handles(const uint8_t *archive_path_u
 extern int32_t crimson_stream_inspect(const uint8_t *archive_path_utf8_ptr, size_t archive_path_utf8_len, uint64_t *out_entries, uint64_t *out_total_bytes, uint64_t *out_largest_bytes, uint8_t *out_over_4gib);
 extern int32_t crimson_stream_list_count(const uint8_t *archive_path_utf8_ptr, size_t archive_path_utf8_len, uint64_t *out_count);
 extern int32_t crimson_stream_list_json(const uint8_t *archive_path_utf8_ptr, size_t archive_path_utf8_len, uint8_t *out_json_ptr, size_t out_json_len, uint64_t *out_len);
+extern int32_t crimson_stream_list_page_json(const uint8_t *archive_path_utf8_ptr, size_t archive_path_utf8_len, uint64_t offset, uint64_t limit, uint8_t *out_json_ptr, size_t out_json_len, uint64_t *out_len);
 extern int32_t crimson_stream_test_archive(const uint8_t *archive_path_utf8_ptr, size_t archive_path_utf8_len, uint64_t cancel_handle, uint64_t *out_tested_bytes);
 
 /* Embedding runtime: a foreign thread registers its exit hook (its arena is adopted

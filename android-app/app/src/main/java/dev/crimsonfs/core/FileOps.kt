@@ -151,6 +151,31 @@ object FileOps {
         else -> "$bytes B"
     }
 
+    fun formatDuration(totalSeconds: Long): String {
+        val sec = totalSeconds.coerceAtLeast(0L)
+        val h = sec / 3600L
+        val m = (sec % 3600L) / 60L
+        val s = sec % 60L
+        return if (h > 0L) String.format(Locale.US, "%d:%02d:%02d", h, m, s)
+        else String.format(Locale.US, "%02d:%02d", m, s)
+    }
+
+    const val PRE_SCAN_SKIP_THRESHOLD_BYTES: Long = 512L * 1024L * 1024L // 512 MiB
+
+    /**
+     * Avoid decompressing huge sequential compressed streams twice (once in `inspectArchive`,
+     * once during extraction). ZIP/ZIP64, 7z, ISO, TAR, and small archives still pre-scan.
+     */
+    fun shouldSkipPreScan(archivePath: String, fileSizeBytes: Long): Boolean {
+        if (fileSizeBytes <= PRE_SCAN_SKIP_THRESHOLD_BYTES) return false
+        val name = archivePath.substringAfterLast('/').substringAfterLast('\\').lowercase(Locale.ROOT)
+        val sequentialSuffixes = listOf(
+            ".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.zst", ".tar.lz4",
+            ".tar.bz2", ".tbz2", ".gz", ".xz", ".zst", ".lz4", ".bz2",
+        )
+        return sequentialSuffixes.any { name.endsWith(it) }
+    }
+
     private val dateFmtThreadLocal = ThreadLocal.withInitial {
         SimpleDateFormat("MMM d", Locale.US)
     }
