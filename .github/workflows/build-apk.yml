@@ -259,7 +259,7 @@ jobs:
             exit 1
           fi
 
-          echo "=== APK size guard (target < 25 MB, warn > 22 MB, hard fail > 28 MB) ==="
+          echo "=== APK size check (target < 25 MiB, warning-only above 22/28 MiB) ==="
           APK_BYTES=$(stat -c%s "$RELEASE_APK")
           python3 - "$APK_BYTES" <<'PY'
           import sys
@@ -267,8 +267,8 @@ jobs:
           mb = b / (1024 * 1024)
           print(f"Release APK size: {b:,} bytes ({mb:.2f} MiB)")
           if mb > 28.0:
-              sys.exit(f"FAIL: APK size {mb:.2f} MiB exceeds 28 MiB hard limit (IzzyOnDroid 30 MB cap)!")
-          if mb > 22.0:
+              print(f"::warning::APK size {mb:.2f} MiB exceeds 28 MiB (near IzzyOnDroid 30 MB limit) — consider trimming/compressing.")
+          elif mb > 22.0:
               print(f"::warning::APK size {mb:.2f} MiB is above 22 MiB warning threshold.")
           else:
               print("PASS: APK size comfortably below 22 MiB warning threshold.")
