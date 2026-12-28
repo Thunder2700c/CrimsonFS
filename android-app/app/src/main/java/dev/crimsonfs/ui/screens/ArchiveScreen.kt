@@ -113,6 +113,7 @@ fun ArchiveScreen(
     var pwError by remember { mutableStateOf<String?>(null) }
     var editingEntryPath by remember { mutableStateOf<String?>(null) }
     var editingEntryText by remember { mutableStateOf("") }
+    var currentPrefix by remember(archivePath) { mutableStateOf("") }
     var reloadTick by remember { mutableStateOf(0) }
 
     val addFileLauncher = rememberLauncherForActivityResult(
@@ -154,7 +155,6 @@ fun ArchiveScreen(
     var hasMore by remember(archivePath) { mutableStateOf(false) }
     var pageTruncated by remember(archivePath) { mutableStateOf(false) }
     var loadingMore by remember(archivePath) { mutableStateOf(false) }
-    var currentPrefix by remember(archivePath) { mutableStateOf("") }
     var visibleRows by remember(archivePath) { mutableStateOf<List<ArchiveBrowserRow>>(emptyList()) }
     var loading by remember(archivePath) { mutableStateOf(true) }
 

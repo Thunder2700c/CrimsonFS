@@ -84,7 +84,7 @@ object Zip4jManager {
                 val files = validSources.filter { it.isFile }
                 val dirs = validSources.filter { it.isDirectory }
                 if (dirs.isEmpty()) {
-                    zf.createSplitArchive(files, params, true, splitPartBytes!!)
+                    zf.createSplitZipFile(files, params, true, splitPartBytes!!)
                 } else {
                     // Stage combined file list cleanly for split archive creation.
                     val flattened = mutableListOf<File>()
@@ -95,7 +95,7 @@ object Zip4jManager {
                         }
                     }
                     if (flattened.isEmpty()) return Zip4jResult.Error("Selected folders contain no files.")
-                    zf.createSplitArchive(flattened, params, true, splitPartBytes!!)
+                    zf.createSplitZipFile(flattened, params, true, splitPartBytes!!)
                 }
                 Zip4jResult.Ok(outFile)
             } else {
