@@ -175,7 +175,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ ! -x ./gradlew ]; then
-            gradle wrapper --gradle-version 8.10.2
+            gradle wrapper --gradle-version 8.11.1
           fi
           DEPS=$(./gradlew :app:dependencies --configuration releaseRuntimeClasspath --no-daemon)
           if echo "$DEPS" | grep -E "com\.google\.android\.gms|com\.google\.firebase|play-services|admob"; then
